@@ -9,7 +9,7 @@
 ## Regras inviolaveis
 
 1. Nao alterar formulas fisicas, calibracao, temporizacoes, comandos, mensagens, formatos persistidos ou comportamentos funcionais sem justificativa previa e aprovacao.
-2. `TEST_MODE` existe **somente** em `include/config.h`; nenhum `-D` de modo no `platformio.ini` ou em qualquer outro arquivo.
+2. `OPERATION_MODE` existe **somente** em `include/config.h`; nenhum `-D` de modo no `platformio.ini` ou em qualquer outro arquivo. O modo e' um `enum class OperationMode` (ver D12), e os modulos consultam apenas `USE_SIMULATOR` / `USE_TEST_ENDPOINTS`, derivadas no mesmo ponto.
 3. O firmware **nunca** formata o LittleFS automaticamente. Em placa nova, a imagem e enviada uma vez com `pio run -t uploadfs`.
 4. Nunca usar `setInsecure()` nem reduzir a validacao TLS (CA + hostname/SNI).
 5. Nao criar camada de compatibilidade ESP8266/ESP32: o projeto novo e ESP32 puro.
@@ -90,6 +90,25 @@ contagem10 = round(mV * 1023 / 3300), limitada a 0..1023
 **Decisao:** atualizar `check_telegram.py` para verificar as APIs e os mecanismos de seguranca do **ESP32**.
 
 **Consequencias:** as assercoes deixam de exigir `setTrustAnchors`, `setBufferSizes`, `setX509Time`, `getLastSSLError`, `getMaxFreeBlockSize` e `getResetInfoPtr`, e passam a exigir `setCACert`, ausencia de `setInsecure`, timeouts em segundos, `esp_reset_reason`, `getMaxAllocHeap`, `ftruncate` e C++17. Os espelhos numericos dos demais modulos permanecem inalterados.
+
+## D12 - Modo de operacao com tres valores
+
+**Decisao:** substituir a constante booleana `TEST_MODE` por um `enum class` de tres valores, com definicao unica em `include/config.h`:
+
+```cpp
+enum class OperationMode : uint8_t { PRODUCTION, TEST_SIMULATOR, TEST_SENSOR };
+constexpr OperationMode OPERATION_MODE = OperationMode::TEST_SIMULATOR;
+```
+
+- `PRODUCTION`: sensor real (ADC GPIO34) + credenciais/destinos de producao;
+- `TEST_SIMULATOR`: simulador + credenciais/destinos de teste (comportamento anterior de `TEST_MODE = true`);
+- `TEST_SENSOR`: sensor real + credenciais/destinos de teste (bancada de recalibracao).
+
+Os modulos consomem apenas as derivadas `USE_SIMULATOR` e `USE_TEST_ENDPOINTS`, definidas no mesmo ponto do enum. Nenhum arquivo compara `OPERATION_MODE` diretamente e `TEST_MODE` deixou de existir (uso residual falha na compilacao).
+
+**Consequencias:** a mudanca foi motivada pela recalibracao do sensor de nivel depois de alteracoes no circuito - era preciso ler o QDY30A real sem publicar nos destinos de producao. Dois booleanos independentes permitiriam a combinacao sem sentido "producao + simulador"; o enum torna essa combinacao **nao representavel**, e um `static_assert` registra a invariante. A calibracao continua com fonte unica em `include/volume.h` e **nao** depende do modo: o que se ajusta em `TEST_SENSOR` vale igualmente em `PRODUCTION`.
+
+Para a bancada, `sensor::lastMilliVolts()` passa a expor o mV bruto da amostra (antes so a contagem de 10 bits era visivel, em passos de ~3,23 mV) e o log de boot registra a calibracao em vigor sempre que a fonte e' o sensor real; o diagnostico periodico imprime `adc_mv=`. Os textos acima so aparecem fora do simulador, portanto o log de `TEST_SIMULATOR` permanece identico ao anterior.
 
 ## Pendencias de medicao (nao decididas por suposicao)
 

@@ -83,11 +83,16 @@ void printDiagnostics(uint32_t nowMs) {
       static_cast<double>(m.levelMm), static_cast<double>(m.liters),
       static_cast<double>(g_filteredLiters));
 
-  if constexpr (TEST_MODE) {
+  if constexpr (USE_SIMULATOR) {
     Serial.printf(" | cenario=%s | filtro=%u/%u",
                   Simulator::scenarioName(SIM_SCENARIO),
                   static_cast<unsigned>(g_volumeFilter.sampleCount()),
                   static_cast<unsigned>(MOVING_AVERAGE_WINDOW));
+  } else {
+    // mV exatos da amostra que gerou adc/volume: e' o numero usado para
+    // recalibrar offset e ganho em include/volume.h.
+    Serial.printf(" | adc_mv=%lu",
+                  static_cast<unsigned long>(sensor::lastMilliVolts()));
   }
 
   // Informacoes de Wi-Fi e hora
@@ -118,11 +123,25 @@ void printStartup() {
   Serial.print("Estagio: ");
   Serial.println(kStageName);
   Serial.print("Modo: ");
-  Serial.println(TEST_MODE ? "TESTE (simulador)" : "PRODUCAO (ADC GPIO34)");
+  Serial.println(operationModeLabel());
 
-  if constexpr (TEST_MODE) {
+  if constexpr (USE_SIMULATOR) {
     Serial.print("Cenario: ");
     Serial.println(Simulator::scenarioName(SIM_SCENARIO));
+  } else if constexpr (USE_TEST_ENDPOINTS) {
+    Serial.println("Sensor: ADC GPIO34 (cenario do simulador ignorado)");
+    Serial.println("Aviso: dados reais publicados nos destinos de TESTE");
+  } else {
+    Serial.println("Sensor: ADC GPIO34");
+  }
+
+  if constexpr (!USE_SIMULATOR) {
+    // Registra a calibracao em vigor: sem isso nao ha como correlacionar a
+    // bancada com o que o firmware esta aplicando.
+    Serial.printf("Calibracao: offset=%.1f mm | correcao=%.3f | %.2f L/mm\n",
+                  static_cast<double>(volume::kLevelOffsetMm),
+                  static_cast<double>(volume::kLevelCorrection),
+                  static_cast<double>(volume::kLitersPerMm));
   }
 
   Serial.print("Amostragem: ");

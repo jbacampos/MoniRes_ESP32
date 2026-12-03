@@ -69,7 +69,7 @@ No ESP32, `A0` **nao** e o GPIO34 (aponta para GPIO36). O codigo novo usa os num
 ## Restricoes de migracao
 
 - Nao alterar formulas fisicas, calibracao, temporizacoes, comandos, mensagens ou formatos persistidos sem aprovacao previa.
-- `TEST_MODE` apenas em `include/config.h`; nenhum `-D` de modo.
+- `OPERATION_MODE` apenas em `include/config.h`; nenhum `-D` de modo. Os tres valores sao `PRODUCTION` (sensor real + producao), `TEST_SIMULATOR` (simulador + teste) e `TEST_SENSOR` (sensor real + teste, para recalibracao).
 - Nunca `setInsecure()`; CA + hostname/SNI sempre validados.
 - LittleFS sem formatacao automatica; falha de montagem deixa o modulo indisponivel, sem apagar dados.
 - O cliente HTTP/1.1 proprio do Telegram e preservado; nao sera trocado por biblioteca.
@@ -77,5 +77,5 @@ No ESP32, `A0` **nao** e o GPIO34 (aponta para GPIO36). O codigo novo usa os num
 
 ## Documentacao
 
-- `docs/MIGRATION_DECISIONS.md`: decisoes aprovadas (D1..D11) e pendencias de medicao.
+- `docs/MIGRATION_DECISIONS.md`: decisoes aprovadas (D1..D12) e pendencias de medicao.
 - `docs/TRACEABILITY.md`: mapa arquivo original -> destino, etapa e hashes.

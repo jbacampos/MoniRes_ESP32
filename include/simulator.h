@@ -5,7 +5,7 @@
 #include "config.h"
 
 // ============================================================================
-//  Simulador de sensor (somente modo TESTE)
+//  Simulador de sensor (usado somente quando USE_SIMULATOR == true)
 //
 //  Gera contagens de ADC equivalentes as de um QDY30A real, aplicando o
 //  inverso da calibracao de volume. A evolucao do cenario usa apenas o tempo

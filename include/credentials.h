@@ -4,14 +4,15 @@
 //  Selecao central de credenciais
 //
 //  Este e o UNICO lugar do projeto que escolhe entre producao e teste. Tudo
-//  deriva da constante TEST_MODE (config.h): nenhum modulo decide ambiente por
-//  conta propria, apenas consome os ACTIVE_* definidos aqui.
+//  deriva da constante USE_TEST_ENDPOINTS (config.h), que por sua vez e'
+//  derivada de OPERATION_MODE: nenhum modulo decide ambiente por conta propria,
+//  apenas consome os ACTIVE_* definidos aqui.
 //
 //  Os valores brutos ficam em include/secrets.h (unico arquivo de credenciais),
 //  que NAO e versionado (modelo: include/secrets.h.example).
 //
 //  Este header NAO inicializa hardware, rede nem filesystem: apenas expõe
-//  constantes constexpr derivadas de TEST_MODE + secrets.h.
+//  constantes constexpr derivadas de USE_TEST_ENDPOINTS + secrets.h.
 // ============================================================================
 
 #include "config.h"
@@ -21,24 +22,27 @@
 // funcao constexpr (e nao if constexpr) porque o resultado inicializa
 // constantes no escopo de namespace, onde if constexpr nao se aplica.
 template <typename T>
-constexpr T selectValue(bool testMode, T production, T test) {
-  return testMode ? test : production;
+constexpr T selectValue(bool useTestEndpoints, T production, T test) {
+  return useTestEndpoints ? test : production;
 }
 
 constexpr const char *ACTIVE_WIFI_SSID =
-    selectValue(TEST_MODE, WIFI_SSID_PROD, WIFI_SSID_TEST);
+    selectValue(USE_TEST_ENDPOINTS, WIFI_SSID_PROD, WIFI_SSID_TEST);
 constexpr const char *ACTIVE_WIFI_PASSWORD =
-    selectValue(TEST_MODE, WIFI_PASSWORD_PROD, WIFI_PASSWORD_TEST);
+    selectValue(USE_TEST_ENDPOINTS, WIFI_PASSWORD_PROD, WIFI_PASSWORD_TEST);
 constexpr const char *ACTIVE_TB_TOKEN =
-    selectValue(TEST_MODE, TB_ACCESS_TOKEN_PROD, TB_ACCESS_TOKEN_TEST);
+    selectValue(USE_TEST_ENDPOINTS, TB_ACCESS_TOKEN_PROD, TB_ACCESS_TOKEN_TEST);
 
 // Telegram: token do bot e chats autorizados (o segundo e opcional).
 constexpr const char *ACTIVE_TELEGRAM_BOT_TOKEN =
-    selectValue(TEST_MODE, TELEGRAM_BOT_TOKEN_PROD, TELEGRAM_BOT_TOKEN_TEST);
+    selectValue(USE_TEST_ENDPOINTS, TELEGRAM_BOT_TOKEN_PROD,
+                TELEGRAM_BOT_TOKEN_TEST);
 constexpr const char *ACTIVE_TELEGRAM_CHAT_ID =
-    selectValue(TEST_MODE, TELEGRAM_CHAT_ID_PROD, TELEGRAM_CHAT_ID_TEST);
+    selectValue(USE_TEST_ENDPOINTS, TELEGRAM_CHAT_ID_PROD,
+                TELEGRAM_CHAT_ID_TEST);
 constexpr const char *ACTIVE_TELEGRAM_CHAT_ID2 =
-    selectValue(TEST_MODE, TELEGRAM_CHAT_ID2_PROD, TELEGRAM_CHAT_ID2_TEST);
+    selectValue(USE_TEST_ENDPOINTS, TELEGRAM_CHAT_ID2_PROD,
+                TELEGRAM_CHAT_ID2_TEST);
 
 // Host e porta do broker sao unicos para os dois ambientes (MQTT sobre TLS).
 // Nao existe porta 1883 no MoniRes: texto puro nao e usado.

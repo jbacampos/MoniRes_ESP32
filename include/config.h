@@ -4,7 +4,7 @@
 //  MoniRes_ESP32 - configuracao do firmware
 //
 //  Ponto central de configuracao. Nao existe outro lugar no projeto que
-//  escolha entre teste e producao (ver TEST_MODE abaixo).
+//  escolha entre teste e producao (ver OPERATION_MODE abaixo).
 //
 //  Projeto ESP32 DevKit V1 30 pinos (ESP32-WROOM-32, CH340):
 //    QDY30A analógico  -> GPIO34  (entrada pura, sem pull)
@@ -21,18 +21,59 @@
 #include "volume.h"
 
 // ---------------------------------------------------------------------------
-//  Modo de teste - a UNICA chave de selecao de ambiente
+//  Modo de operacao - a UNICA chave de selecao do firmware
 //
-//  Alterar SOMENTE este valor seleciona, em um unico ponto, quais credenciais e
-//  destinos toda a comunicacao usa:
-//    true  -> ambiente de TESTE (simulador de sensor + credenciais de teste)
-//    false -> PRODUCAO (analogRead(GPIO34) + credenciais de producao)
+//  Este ponto decide DUAS coisas que precisam andar juntas:
+//    (a) de onde vem a leitura do nivel: simulador ou sensor real (GPIO34);
+//    (b) quais credenciais e destinos a comunicacao usa: producao ou teste
+//        (Wi-Fi, ThingsBoard e Telegram - ver credentials.h).
 //
-//  Nenhum outro arquivo (nem os ambientes do platformio.ini) define modo:
-//  sensor, Wi-Fi, ThingsBoard e, futuramente, Telegram e OTA derivam tudo
-//  daqui, por if constexpr ou por funcoes constexpr (ver credentials.h).
+//  Por isso a escolha e' um enum de tres valores: a combinacao sem sentido
+//  "producao + simulador" nao existe, ou seja, nao e' representavel.
+//
+//    PRODUCTION     -> sensor real + credenciais/destinos de PRODUCAO
+//    TEST_SIMULATOR -> simulador   + credenciais/destinos de TESTE
+//    TEST_SENSOR    -> sensor real + credenciais/destinos de TESTE
+//                      (recalibracao de bancada: le o QDY30A de verdade, mas
+//                       publica somente nos destinos de teste)
+//
+//  Nenhum outro arquivo compara OPERATION_MODE: sensor, Wi-Fi, ThingsBoard e
+//  Telegram consomem apenas USE_SIMULATOR / USE_TEST_ENDPOINTS (abaixo) ou as
+//  constantes ACTIVE_* (credentials.h). Nenhum -D do platformio.ini define
+//  modo.
 // ---------------------------------------------------------------------------
-constexpr bool TEST_MODE = true;  // true = test, false = production
+enum class OperationMode : uint8_t {
+  PRODUCTION,      // sensor real + producao
+  TEST_SIMULATOR,  // simulador + teste
+  TEST_SENSOR,     // sensor real + teste
+};
+
+// A chave. Alterar SOMENTE esta linha muda o modo do firmware inteiro.
+constexpr OperationMode OPERATION_MODE = OperationMode::TEST_SIMULATOR;
+
+// Derivadas do modo: sao elas (e nao OPERATION_MODE) que os modulos consultam.
+constexpr bool USE_SIMULATOR =
+    (OPERATION_MODE == OperationMode::TEST_SIMULATOR);
+constexpr bool USE_TEST_ENDPOINTS =
+    (OPERATION_MODE != OperationMode::PRODUCTION);
+
+// Rotulo do log de boot: o texto do modo fica em um lugar so.
+constexpr const char *operationModeLabel(OperationMode mode = OPERATION_MODE) {
+  switch (mode) {
+    case OperationMode::PRODUCTION:
+      return "PRODUCAO (sensor real + credenciais de producao)";
+    case OperationMode::TEST_SIMULATOR:
+      return "TESTE (simulador + credenciais de teste)";
+    case OperationMode::TEST_SENSOR:
+      return "TESTE (sensor real + credenciais de teste)";
+  }
+  return "?";
+}
+
+// Invariante: o simulador nunca roda com destinos de producao. As derivadas
+// acima ja garantem isso; a assercao trava a regra caso sejam alteradas.
+static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
+              "o simulador nao pode ser usado com credenciais de producao");
 
 // ---------------------------------------------------------------------------
 //  Versao do firmware - definicao UNICA
@@ -112,7 +153,7 @@ constexpr bool BUTTON_USE_INTERNAL_PULLUP = false;
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-//  Simulador (usado somente no modo TESTE)
+//  Simulador (usado somente quando USE_SIMULATOR == true)
 // ---------------------------------------------------------------------------
 enum class SimScenario : uint8_t {
   CONSTANT,    // nivel fixo
@@ -181,9 +222,9 @@ static_assert(PIN_DISPLAY_DIO != PIN_BUTTON,
 // ---------------------------------------------------------------------------
 //  Comunicacao (Wi-Fi + ThingsBoard)
 //
-//  Os parametros abaixo valem para os dois ambientes. O que muda entre TESTE e
-//  PRODUCAO sao apenas as credenciais e o destino (credentials.h), sempre
-//  derivados de TEST_MODE.
+//  Os parametros abaixo valem para os tres modos de operacao. O que muda entre
+//  TESTE e PRODUCAO sao apenas as credenciais e o destino (credentials.h),
+//  sempre derivados de OPERATION_MODE.
 //
 //  NOTA ESP32: esta secao manteve as temporizacoes do programa original. Os
 //  valores de TLS/heap (que no ESP8266 dependiam do BearSSL e de medicao de
