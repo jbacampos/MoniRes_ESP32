@@ -3,7 +3,8 @@
 //
 //  Este arquivo substitui o esqueleto da Etapa 1. Nesta etapa, so sao
 //  orquestrados:
-//   - leitura do sensor QDY30A via ADC (GPIO34, contagem 10 bits, D2);
+//   - leitura do sensor QDY30A via ADC (GPIO34) e conversao direta
+//     tensao (mV) -> volume (L) pela curva de calibracao de include/volume.h;
 //   - filtro de media movel (50 amostras);
 //   - display TM1637 (CLK=GPIO22, DIO=GPIO23);
 //   - botao de religamento do display (GPIO16, ativo em HIGH);
@@ -61,7 +62,18 @@ uint32_t g_lastDiagnosticMs = 0;
 void sampleAndProcess(uint32_t nowMs) {
   const uint16_t adc = sensor::read(nowMs);
 
-  g_lastMeasurement = volume::compute(adc);
+  // Fonte unica da tensao: o sensor real entrega o mV exato da amostra (antes
+  // de a contagem de 10 bits quantizar); o simulador entrega a contagem, que e'
+  // convertida de volta para mV pela MESMA relacao que o ADC aplica.
+  float milliVolts = 0.0f;
+  if constexpr (USE_SIMULATOR) {
+    milliVolts = volume::milliVoltsFromAdc(adc);
+  } else {
+    milliVolts = static_cast<float>(sensor::lastMilliVolts());
+  }
+
+  // Conversao nova: mV -> litros (curva experimental + teto operacional).
+  g_lastMeasurement = volume::compute(adc, milliVolts);
   g_volumeFilter.add(g_lastMeasurement.liters);
   g_filteredLiters = g_volumeFilter.average();
 
@@ -75,11 +87,13 @@ void sampleAndProcess(uint32_t nowMs) {
 void printDiagnostics(uint32_t nowMs) {
   const volume::Measurement& m = g_lastMeasurement;
 
+  // "nivel" e' o nivel geometrico equivalente ao volume convertido
+  // (litros / 41,52 L/mm) - informativo, nao participa da conversao.
   Serial.printf(
-      "[%7.2f s] adc=%u | tensao=%.3f V | sensor=%.1f mm | nivel=%.1f mm | "
+      "[%7.2f s] adc=%u | tensao=%.3f V | nivel=%.1f mm | "
       "vol_inst=%.1f L | vol_filt=%.1f L",
       static_cast<double>(nowMs) / 1000.0, static_cast<unsigned>(m.adc),
-      static_cast<double>(m.voltageV), static_cast<double>(m.sensorMm),
+      static_cast<double>(m.milliVolts) / 1000.0,
       static_cast<double>(m.levelMm), static_cast<double>(m.liters),
       static_cast<double>(g_filteredLiters));
 
@@ -89,8 +103,8 @@ void printDiagnostics(uint32_t nowMs) {
                   static_cast<unsigned>(g_volumeFilter.sampleCount()),
                   static_cast<unsigned>(MOVING_AVERAGE_WINDOW));
   } else {
-    // mV exatos da amostra que gerou adc/volume: e' o numero usado para
-    // recalibrar offset e ganho em include/volume.h.
+    // mV exatos da amostra que gerou o volume: numero usado na recalibracao de
+    // bancada (mesmo campo de antes - a curva nova consome este valor).
     Serial.printf(" | adc_mv=%lu",
                   static_cast<unsigned long>(sensor::lastMilliVolts()));
   }
@@ -138,10 +152,19 @@ void printStartup() {
   if constexpr (!USE_SIMULATOR) {
     // Registra a calibracao em vigor: sem isso nao ha como correlacionar a
     // bancada com o que o firmware esta aplicando.
-    Serial.printf("Calibracao: offset=%.1f mm | correcao=%.3f | %.2f L/mm\n",
-                  static_cast<double>(volume::kLevelOffsetMm),
-                  static_cast<double>(volume::kLevelCorrection),
-                  static_cast<double>(volume::kLitersPerMm));
+    Serial.printf("Calibracao: curva mV -> L com %u pontos | %.2f..%.2f mV | "
+                  "%.0f..%.0f L\n",
+                  static_cast<unsigned>(volume::kCalPointCount),
+                  static_cast<double>(volume::kCalPoints[0].mv),
+                  static_cast<double>(
+                      volume::kCalPoints[volume::kCalPointCount - 1].mv),
+                  static_cast<double>(volume::kCalPoints[0].liters),
+                  static_cast<double>(
+                      volume::kCalPoints[volume::kCalPointCount - 1].liters));
+    // Ressalva dos dados (ver docs/CALIBRATION_QDY30A.md): as tensoes da curva
+    // foram reconstruidas a partir do ensaio, nao medidas com multimetro.
+    Serial.println("Calibracao: tensoes reconstruidas pela formula antiga,"
+                   " nao medidas (docs/CALIBRATION_QDY30A.md)");
   }
 
   Serial.print("Amostragem: ");
@@ -161,8 +184,8 @@ void printStartup() {
   Serial.println(" ms");
 
   Serial.print("Referencia 100%: ");
-  Serial.print(volume::maxMeasurableLiters(), 1);
-  Serial.println(" L");
+  Serial.print(static_cast<double>(volume::kMaxOperationalLiters), 1);
+  Serial.println(" L (limite operacional)");
 
   Serial.println("Contrato de hardware: OK");
 }
@@ -275,6 +298,10 @@ void loop() {
   telegramContext.hasRate = rate::hasRate(g_rate);
   telegramContext.history = &g_history;
   telegramContext.alerts = &g_alerts;
+  // Rede e sinal para a linha do /status. ssid() devolve "" sem conexao (o
+  // /status mostra "sem conexão") e o RSSI so tem significado conectado.
+  telegramContext.wifiSsid = g_wifi.ssid();
+  telegramContext.wifiRssi = static_cast<int16_t>(g_wifi.rssi());
   g_telegram.update(now, telegramContext);
 
   // Diagnostico em frequencia propria.

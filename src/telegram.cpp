@@ -31,8 +31,19 @@ bool g_clientConfigured = false;
 uint32_t g_sessionStartMs = 0;
 
 char g_body[TELEGRAM_BODY_MAX];
-constexpr size_t kFormCapacity = 1280;
+// Formulario do sendMessage: prefixo ("chat_id=...&parse_mode=HTML&text=", ~42 B
+// com um chat_id de 12 digitos) + texto URL-encoded. O urlEncode() gasta ate 3 B
+// por byte do texto, entao a capacidade cobre 3 x TG_MESSAGE_MAX + prefixo
+// (3 x 448 + 42 = 1386) com folga. Aumentar TG_MESSAGE_MAX exige rever este
+// valor; sem isso, uma mensagem grande deixaria de ser enviada (urlEncode
+// devolve 0 e sendMessage falha).
+constexpr size_t kFormCapacity = 1536;
 char g_form[kFormCapacity];
+
+// Invariante do par acima: se TG_MESSAGE_MAX crescer (ver include/telegram_text.h)
+// e este valor nao acompanhar, o envio de mensagens grandes falharia em silencio.
+static_assert(kFormCapacity >= 3 * TG_MESSAGE_MAX + 64,
+              "kFormCapacity precisa caber TG_MESSAGE_MAX depois do URL-encoding");
 char g_message[TG_MESSAGE_MAX];
 char g_request[256];
 char g_line[128];
@@ -498,6 +509,14 @@ void buildStatusData(const TelegramContext &context, TelegramStatusData &data) {
   data.hasRate = context.hasRate;
   data.rateLpm = context.rateLpm;
 
+  // Rede Wi-Fi: o contexto entrega a constante de credentials.h (ponteiro
+  // estatico); a copia limitada mantem a camada de texto independente do
+  // tamanho do SSID e garante o terminador.
+  if (context.wifiSsid != nullptr && context.wifiSsid[0] != '\0') {
+    snprintf(data.wifiSsid, sizeof(data.wifiSsid), "%s", context.wifiSsid);
+    data.wifiRssi = context.wifiRssi;
+  }
+
   if (context.sampleValid && context.alerts != nullptr) {
     data.hasLevel = true;
     data.level = context.alerts->levelForVolume(context.volumeL);
@@ -743,8 +762,7 @@ void Telegram::setOtaFailure(const char *reason) {
            TG_TEXT("OTA: não atualizado (%s)"), reason);
 }
 
-void Telegram::sendBootNotice(uint32_t nowMs,
-                              const TelegramContext &context) {
+void Telegram::sendBootNotice(uint32_t nowMs) {
   if (m_bootNoticeSent ||
       m_bootNoticeAttempts >= TELEGRAM_BOOT_NOTICE_MAX_ATTEMPTS) {
     return;
@@ -755,12 +773,9 @@ void Telegram::sendBootNotice(uint32_t nowMs,
     return;
   }
 
-  const bool hasVolume = context.sampleValid && context.alerts != nullptr;
-  const alerts::Level level =
-      hasVolume ? context.alerts->levelForVolume(context.volumeL)
-                : alerts::Level::NORMAL;
-  buildBootMessage(m_bootReason, FIRMWARE_VERSION, level, hasVolume,
-                   context.volumeL, g_message, sizeof(g_message),
+  // Sem volume: o aviso sai ~1 s apos o boot, com a media movel ainda quase
+  // vazia - o numero nao seria o volume do tanque (ver buildBootMessage).
+  buildBootMessage(m_bootReason, FIRMWARE_VERSION, g_message, sizeof(g_message),
                    m_otaFailure);
   ++m_bootNoticeAttempts;
   if (sendMessage(chatId, g_message)) {
@@ -796,7 +811,7 @@ void Telegram::pollOnce(uint32_t nowMs, const TelegramContext &context) {
     return;
   }
 
-  sendBootNotice(nowMs, context);
+  sendBootNotice(nowMs);
   flushPendingAlerts(nowMs, context);
 
   const char *offset = m_firstPoll ? "-1" : nullptr;

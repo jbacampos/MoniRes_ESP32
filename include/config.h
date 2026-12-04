@@ -49,7 +49,7 @@ enum class OperationMode : uint8_t {
 };
 
 // A chave. Alterar SOMENTE esta linha muda o modo do firmware inteiro.
-constexpr OperationMode OPERATION_MODE = OperationMode::TEST_SIMULATOR;
+constexpr OperationMode OPERATION_MODE = OperationMode::TEST_SENSOR;
 
 // Derivadas do modo: sao elas (e nao OPERATION_MODE) que os modulos consultam.
 constexpr bool USE_SIMULATOR =
@@ -85,7 +85,9 @@ static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
 // O valor TEM de ser igual ao tag da release publicada: o /ota compara o tag com
 // esta string, e um binario cuja versao interna fica atras do proprio tag faz o
 // dispositivo reinstalar a mesma imagem em todo /ota.
-constexpr char FIRMWARE_VERSION[] = "2.1.4"; // Publicação no ThingsBoard e comandos e alertas do Telegram
+// constexpr char FIRMWARE_VERSION[] = "2.2.1"; // OTA e recalibração do sensor
+// constexpr char FIRMWARE_VERSION[] = "2.2.2"; // Altera saída de comandos
+constexpr char FIRMWARE_VERSION[] = "2.2.4"; // Unifica mensagens, usando sempre "versão" e não "firmware"
 
 // ---------------------------------------------------------------------------
 //  Hardware (ESP32 DevKit V1 30 pinos / WROOM-32)
@@ -174,27 +176,39 @@ constexpr float SIM_TIME_SCALE = 0.10f; // 0.1x: rampas de 1200 s
 constexpr uint32_t SIM_SCENARIO_DURATION_MS = 120000; // rampas/recuperacao
 constexpr float    SIM_NOISE_AMPLITUDE_COUNTS = 3.0f; // +/- 3 contagens ADC
 
-constexpr float SIM_CONSTANT_LEVEL_MM      = 1500.0f;
-constexpr float SIM_FILLING_START_MM       = 300.0f;
-constexpr float SIM_FILLING_END_MM         = 2500.0f;
-constexpr float SIM_DRAINING_START_MM      = 2500.0f;
-constexpr float SIM_DRAINING_END_MM        = 200.0f;
-constexpr float SIM_OSCILLATING_CENTER_MM  = 1500.0f;
-constexpr float SIM_OSCILLATING_AMPLITUDE_MM = 400.0f;
+// ---------------------------------------------------------------------------
+//  Faixa dos cenarios: 0..1000 mm, os limites do ensaio de calibracao
+//
+//  A curva cobre 106,46 mV (tanque vazio) a 1092,52 mV (1000 mm = 41.520 L).
+//  Acima de 1000 mm NAO existe calibracao, e o simulador nao deve inventar uma:
+//  nivel acima do topo da curva produziria tensao saturada e volume preso no
+//  teto, mascarando o cenario. Os valores abaixo antes chegavam a 2500 mm, que
+//  so fazia sentido na escala linear antiga.
+// ---------------------------------------------------------------------------
+constexpr float SIM_CONSTANT_LEVEL_MM      = 500.0f;
+constexpr float SIM_FILLING_START_MM       = 100.0f;
+constexpr float SIM_FILLING_END_MM         = 1000.0f;
+constexpr float SIM_DRAINING_START_MM      = 1000.0f;
+constexpr float SIM_DRAINING_END_MM        = 100.0f;
+constexpr float SIM_OSCILLATING_CENTER_MM  = 550.0f;
+constexpr float SIM_OSCILLATING_AMPLITUDE_MM = 200.0f;
 constexpr float SIM_OSCILLATING_PERIOD_MS    = 60000.0f;
-// Nivel igual a zero: a leitura fica abaixo do offset de 50 mm e a calibracao
-// deve limitar nivel e volume a zero (exercita o clamp de seguranca).
+// Nivel igual a zero: a tensao cai no primeiro ponto da curva (106,46 mV), que
+// devolve 0 L - exercita o fundo da curva e o alerta critico.
 constexpr float SIM_CRITICAL_LEVEL_MM        = 0.0f;
-constexpr float SIM_RECOVERY_START_MM      = 200.0f;
-constexpr float SIM_RECOVERY_END_MM        = 2200.0f;
+constexpr float SIM_RECOVERY_START_MM      = 100.0f;
+constexpr float SIM_RECOVERY_END_MM        = 900.0f;
 
 // CYCLE: esvazia de SIM_DRAINING_START_MM ate SIM_DRAINING_END_MM em
 // SIM_CYCLE_DRAIN_MS, enche de volta em SIM_CYCLE_FILL_MS e recomeca, para
-// sempre. Com os limites de fabrica (atencao 60%, critico 30%, histerese 5%)
-// um ciclo de 240 s percorre, nesta ordem: atingiu a atencao (~41 s), atingiu o
-// critico (~84 s), recuperou-se do critico (~163 s) e recuperou-se da atencao
-// (~206 s) - os quatro avisos, mais as histereses de um lado so. O
-// OSCILLATING, em contraste, oscila em volta de 1500 mm e so cruza a atencao.
+// sempre. Com os limites de fabrica (atencao 60%, critico 30%, histerese 5%) e a
+// referencia de 100% em 40.000 L, os limiares ficam em 24.000 L (578 mm),
+// 12.000 L (289 mm), recuperacao do critico em 14.000 L (337 mm) e da atencao em
+// 26.000 L (626 mm). Um ciclo de 240 s percorre, nesta ordem: atingiu a atencao
+// (~57 s), atingiu o critico (~95 s), recuperou-se do critico (~152 s) e
+// recuperou-se da atencao (~191 s) - os quatro avisos, mais as histereses de um
+// lado so. O OSCILLATING, em contraste, oscila em volta de 550 mm (350..750) e
+// so cruza a atencao.
 constexpr uint32_t SIM_CYCLE_DRAIN_MS = 120000UL;
 constexpr uint32_t SIM_CYCLE_FILL_MS  = 120000UL;
 
@@ -518,14 +532,18 @@ static_assert(GITHUB_OTA_MIN_IMAGE_BYTES >= 131072UL,
 //    subiu para >= lc + hist       -> "recuperou-se do nivel critico"
 //    subiu para >= lr + hist       -> "recuperou-se do nivel de atencao"
 //
-//  Os limiares sao PERCENTUAIS DO MAIOR VOLUME MEDIVEL (fundo de escala do
-//  sensor): 100% = volume::maxMeasurableLiters() = 116.651 L (nivel corrigido de
-//  2.809,5 mm). Usa-se o teto do sensor, e nao os 3 m de agua do reservatorio,
-//  porque o ADC satura em 3,0 V - ou seja, 3 m de agua NAO seriam medidos e um
-//  limiar acima de 93,65% nunca disparara.
+//  Os limiares sao PERCENTUAIS DO LIMITE OPERACIONAL de volume
+//  (volume::kMaxOperationalLiters): 100% = 40.000 L, valor PROVISORIO que sera
+//  revisto depois de observado o historico real do reservatorio.
 //
-//  Quando o nivel maximo real for identificado em producao, basta ajustar a
-//  calibracao em include/volume.h (as constantes sao a fonte unica deste numero).
+//  A referencia dos alertas e' a MESMA constante que limita o volume publicado e
+//  apresentado - um teto, duas funcoes. Nao existe mais a referencia de
+//  116.651 L derivada da calibracao linear antiga (que nunca era alcancada: o
+//  tanque cheio tem ~41.500 L, ou seja, o nivel ficava preso em atencao/critico).
+//
+//  Os percentuais configurados pelo operador (/w) sao PRESERVADOS como estao:
+//  nenhum limite e' gravado em litros, entao mudar o teto recalcula
+//  automaticamente os litros de cada percentual, sem tocar na configuracao.
 // ---------------------------------------------------------------------------
 constexpr uint8_t ALERT_DEFAULT_RISK_PCT     = 60;
 constexpr uint8_t ALERT_DEFAULT_CRITICAL_PCT = 30;
@@ -541,9 +559,14 @@ constexpr uint32_t ALERT_SETTLE_MS = 15000UL;
 constexpr char ALERT_FILE_A[] = "/w-alerts-a.dat";
 constexpr char ALERT_FILE_B[] = "/w-alerts-b.dat";
 
-static_assert(volume::maxMeasurableLiters() > 116000.0f &&
-                  volume::maxMeasurableLiters() < 117000.0f,
-              "a referencia dos alertas deve ser o teto do sensor (116.651 L)");
+// O limite operacional precisa ser positivo e NAO pode passar do topo da curva
+// (1000 mm x 41,52 L/mm = 41.520 L): um teto acima do que a conversao consegue
+// produzir deixaria os alertas inalcancaveis - exatamente o defeito da
+// referencia antiga de 116.651 L.
+static_assert(volume::kMaxOperationalLiters > 0.0f,
+              "o limite operacional de volume deve ser positivo");
+static_assert(volume::kMaxOperationalLiters <= volume::kLitersPerMm * 1000.0f,
+              "o limite operacional nao pode passar do topo da curva de calibracao");
 static_assert(ALERT_DEFAULT_CRITICAL_PCT < ALERT_DEFAULT_RISK_PCT,
               "o limiar critico deve ser menor que o de atencao");
 static_assert(ALERT_DEFAULT_RISK_PCT + ALERT_DEFAULT_HIST_PCT <= 100,

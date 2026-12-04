@@ -55,6 +55,13 @@ struct TelegramContext {
   float rateLpm = 0.0f;
   bool hasRate = false;
 
+  // Rede Wi-Fi no momento da consulta, para a linha do /status. wifiSsid vazio
+  // (ou nullptr) significa sem conexao: o /status mostra "sem conexão" e nao
+  // exibe RSSI. Preenchido por main.cpp com o MESMO WiFiManager que decide a
+  // conexao - o texto vem de credentials.h (sem alocacao de String).
+  const char *wifiSsid = nullptr;
+  int16_t wifiRssi = 0;
+
   // Fonte unica dos agregados usados pelo /status.
   const History *history = nullptr;
 
@@ -112,8 +119,10 @@ class Telegram {
   bool loadUpdateOffset();
   bool persistUpdateOffset(int64_t nextOffset);
 
-  // Aviso de boot: usa o mesmo caminho de envio das respostas de comando.
-  void sendBootNotice(uint32_t nowMs, const TelegramContext &context);
+  // Aviso de boot (Reiniciado. / Motivo / Versão): usa o mesmo caminho de envio
+  // das respostas de comando. Nao depende do contexto - o volume de agora e'
+  // papel do /status, que responde com a janela do filtro cheia.
+  void sendBootNotice(uint32_t nowMs);
 
   // Entrega no maximo um alerta pendente por consulta. O alerta so e confirmado
   // depois que o envio ao Telegram for confirmado.

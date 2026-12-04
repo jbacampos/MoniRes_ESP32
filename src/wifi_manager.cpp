@@ -92,6 +92,13 @@ bool WiFiManager::credentialsPending() const { return m_credentialsPending; }
 
 int32_t WiFiManager::rssi() const { return WiFi.RSSI(); }
 
+// ssid() — rede em uso. O firmware conecta apenas em ACTIVE_WIFI_SSID
+// (credentials.h), entao a constante e' a propria rede da sessao; sem conexao
+// devolve "" e o /status mostra "sem conexão". Ponteiro estatico, sem alocacao.
+const char *WiFiManager::ssid() const {
+  return connected() ? ACTIVE_WIFI_SSID : "";
+}
+
 // logConnected() — Serial.printf idêntico ao original
 void WiFiManager::logConnected(uint32_t nowMs) {
   Serial.printf("[%7.2f s] Wi-Fi: conectado (ip=%s, rssi=%d dBm)\n",

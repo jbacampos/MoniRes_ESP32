@@ -1,13 +1,24 @@
-"""Verificacao numerica da logica de src/moving_average.cpp e src/volume.cpp.
+"""Verificacao numerica de src/moving_average.cpp, src/volume.cpp e alerts.h.
 
-Este PC nao possui compilador C++ nativo (apenas o cross-compiler xtensa do
-ESP8266), portanto a conferencia dos valores e feita aqui, reproduzindo passo a
-passo o mesmo algoritmo com precisao float32 (struct 'f'), igual ao 'float' do
-ESP8266. O teste C++ equivalente esta em tools/host_test/hosttest.cpp.
+Este PC nao possui compilador C++ nativo com biblioteca padrao (so ha o
+cross-compiler xtensa do ESP32), portanto a conferencia dos valores e feita
+aqui, reproduzindo passo a passo o mesmo algoritmo com precisao float32
+(struct 'f'), igual ao 'float' do ESP32. O teste C++ equivalente esta em
+tools/host_test/hosttest.cpp.
+
+As constantes de calibracao (curva mV -> litros e limite operacional) e as
+faixas dos cenarios do simulador sao lidas dos headers REAIS do projeto: se
+elas mudarem sem que este verificador acompanhe, o script falha.
 """
+import math
+import os
+import re
 import struct
 
 F32 = lambda x: struct.unpack('f', struct.pack('f', float(x)))[0]
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+INCLUDE_DIR = os.path.join(HERE, '..', '..', 'include')
 
 
 class MovingAverage:
@@ -38,24 +49,105 @@ class MovingAverage:
         return F32(self.sum / F32(self.count))
 
 
-def volume_compute(adc):
-    """Copia de src/volume.cpp (namespace volume, compute)."""
-    v_ref, adc_max, fs_v, fs_mm = 3.3, 1023.0, 1.1, 1000.0
-    offset, corr, lpm = 50.0, 1.05, 41.52
-    voltage = F32(F32(adc) * F32(v_ref / adc_max))
-    sensor_mm = F32(F32(voltage / fs_v) * fs_mm)
-    level = F32(F32(sensor_mm - offset) / corr)
-    if level < 0.0:
-        level = F32(0.0)
-    liters = F32(level * lpm)
-    return voltage, sensor_mm, level, liters
+def read_header(name):
+    path = os.path.join(INCLUDE_DIR, name)
+    with open(path, encoding='utf-8', errors='replace') as handle:
+        return handle.read()
+
+
+def read_const(name, text=None, pattern=None):
+    """Le uma constante real de um header do projeto."""
+    text = read_header('config.h') if text is None else text
+    rx = pattern or (r'constexpr\s+[\w:]+\s+' + name + r'\s*=\s*([-\d.]+)[fFuUlL]*;')
+    match = re.search(rx, text)
+    if match is None:
+        raise SystemExit('constante %s nao encontrada no header' % name)
+    return float(match.group(1))
+
+
+# ---------------------------------------------------------------------------
+#  Curva de calibracao: copia de include/volume.h + src/volume.cpp
+# ---------------------------------------------------------------------------
+def _read_cal_points():
+    path = os.path.join(HERE, '..', '..', 'src', 'volume.cpp')
+    with open(path, encoding='utf-8', errors='replace') as handle:
+        text = handle.read()
+    body = re.search(r'kCalPoints\[\]\s*=\s*\{(.*?)\};', text, re.S)
+    if body is None:
+        raise SystemExit('tabela kCalPoints nao encontrada em src/volume.cpp')
+    pairs = re.findall(r'\{\s*([\d.]+)f\s*,\s*([\d.]+)f\s*\}', body.group(1))
+    return tuple((float(mv), float(liters)) for mv, liters in pairs)
+
+
+CAL_POINTS = _read_cal_points()
+MAX_OPERATIONAL_LITERS = read_const(
+    'kMaxOperationalLiters', read_header('volume.h'))
+LITERS_PER_MM = read_const('kLitersPerMm', read_header('volume.h'))
+ADC_VREF = read_const('kAdcReferenceV', read_header('volume.h'))
+ADC_MAX = read_const('kAdcMaxCounts', read_header('volume.h'))
+
+# Cadeia do programa original (congelada): NAO participa da conversao nova,
+# serve apenas de referencia historica do tamanho da correcao.
+LEGACY_OFFSET_MM = 50.0
+LEGACY_CORRECTION = 1.05
+
+
+def liters_for_mv(mv):
+    """Copia de volume::litersForMilliVolts (curva pura, sem teto)."""
+    mv = F32(mv)
+    if not (mv > CAL_POINTS[0][0]):
+        return CAL_POINTS[0][1]
+    for i in range(1, len(CAL_POINTS)):
+        x0, y0 = CAL_POINTS[i - 1]
+        x1, y1 = CAL_POINTS[i]
+        if mv <= x1:
+            return F32(y0 + F32(F32(y1 - y0) * F32(F32(mv - x0) / F32(x1 - x0))))
+    return CAL_POINTS[-1][1]
+
+
+def liters_from_mv(mv):
+    """Copia de volume::litersFromMilliVolts (curva + teto operacional)."""
+    liters = liters_for_mv(mv)
+    return MAX_OPERATIONAL_LITERS if liters > MAX_OPERATIONAL_LITERS else liters
+
+
+def mv_for_liters(liters):
+    """Copia de volume::milliVoltsForLiters (inverso, usado pelo simulador)."""
+    liters = F32(liters)
+    if not (liters > CAL_POINTS[0][1]):
+        return CAL_POINTS[0][0]
+    for i in range(1, len(CAL_POINTS)):
+        y0, x0 = CAL_POINTS[i - 1][1], CAL_POINTS[i - 1][0]
+        y1, x1 = CAL_POINTS[i][1], CAL_POINTS[i][0]
+        if liters <= y1:
+            return F32(x0 + F32(F32(x1 - x0) * F32(F32(liters - y0) / F32(y1 - y0))))
+    return CAL_POINTS[-1][0]
+
+
+def mv_from_adc(adc):
+    """Copia de volume::milliVoltsFromAdc."""
+    return F32(F32(F32(adc) * F32(ADC_VREF * 1000.0)) / ADC_MAX)
+
+
+def level_mm_to_adc(level_mm):
+    """Copia de volume::levelMmToAdc (nivel geometrico -> contagem do ADC)."""
+    if level_mm < 0.0:
+        level_mm = 0.0
+    liters = F32(F32(level_mm) * LITERS_PER_MM)
+    return F32(mv_for_liters(liters) * F32(ADC_MAX / F32(ADC_VREF * 1000.0)))
+
+
+def volume_compute(adc, milli_volts):
+    """Copia de volume::compute: (mV, nivel equivalente, litros)."""
+    liters = liters_from_mv(milli_volts)
+    return F32(milli_volts), F32(F32(liters) / LITERS_PER_MM), liters
 
 
 def original_liters(adc):
-    """Cadeia do programa original, com os tipos inteiros que ele usava."""
+    """Cadeia ANTIGA congelada (inteiros), so para comparacao historica."""
     tensao = adc * (3.3 / 1023.0)
     leitura = int(tensao / 1.1 * 1000.0)
-    nivel = int((leitura - 50) / 1.05)
+    nivel = int((leitura - LEGACY_OFFSET_MM) / LEGACY_CORRECTION)
     if nivel < 0:
         nivel = 0
     return int(nivel * 41.52)
@@ -142,6 +234,353 @@ class PublishGate:
         return self.last_reason
 
 
+# ---------------------------------------------------------------------------
+#  Alertas de nivel: copia de include/alerts.h
+#
+#  Os percentuais configurados sao a UNICA coisa persistida (registro WCFG de
+#  32 B). Os litros de cada limiar sao derivados na hora a partir da referencia
+#  de 100% (volume::kMaxOperationalLiters).
+# ---------------------------------------------------------------------------
+ALERT_RECORD_SIZE = 32
+ALERT_RECORD_MAGIC = 0x47464357      # "WCFG"
+ALERT_RECORD_VERSION = 1
+
+NORMAL, RISK, CRITICAL = 0, 1, 2
+(NONE_EVENT, RISK_ENTERED, CRITICAL_ENTERED,
+ CRITICAL_RECOVERED, RISK_RECOVERED) = range(5)
+
+
+def crc32(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xEDB88320 if (crc & 1) else 0)
+    return (~crc) & 0xFFFFFFFF
+
+
+def alert_reference():
+    """Copia de alerts::maxReferenceLiters()."""
+    return MAX_OPERATIONAL_LITERS
+
+
+def liters_for_pct(pct):
+    """Copia de alerts::litersForPct()."""
+    return F32(alert_reference() * F32(pct / 100.0))
+
+
+def enter_risk_liters(cfg):
+    return liters_for_pct(cfg['risk'])
+
+
+def enter_critical_liters(cfg):
+    return liters_for_pct(cfg['critical'])
+
+
+def recover_risk_liters(cfg):
+    return liters_for_pct(cfg['risk'] + cfg['hist'])
+
+
+def recover_critical_liters(cfg):
+    return liters_for_pct(cfg['critical'] + cfg['hist'])
+
+
+def alert_level_for(cfg, volume):
+    """Copia de alerts::levelFor()."""
+    if volume <= enter_critical_liters(cfg):
+        return CRITICAL
+    if volume <= enter_risk_liters(cfg):
+        return RISK
+    return NORMAL
+
+
+def alert_step(state, cfg, volume):
+    """Copia de alerts::step() (uma transicao por chamada)."""
+    if state == CRITICAL:
+        if volume >= recover_critical_liters(cfg):
+            return RISK, CRITICAL_RECOVERED
+        return state, NONE_EVENT
+    if state == RISK:
+        if volume >= recover_risk_liters(cfg):
+            return NORMAL, RISK_RECOVERED
+        if volume <= enter_critical_liters(cfg):
+            return CRITICAL, CRITICAL_ENTERED
+        return state, NONE_EVENT
+    if volume <= enter_critical_liters(cfg):
+        return CRITICAL, CRITICAL_ENTERED
+    if volume <= enter_risk_liters(cfg):
+        return RISK, RISK_ENTERED
+    return state, NONE_EVENT
+
+
+def encode_alert_record(cfg, level, event, volume, generation):
+    """Copia de alerts::encodeRecord() (layout de 32 B)."""
+    out = bytearray(ALERT_RECORD_SIZE)
+    struct.pack_into('<I', out, 0, ALERT_RECORD_MAGIC)
+    out[4] = ALERT_RECORD_VERSION
+    out[5] = cfg['risk']
+    out[6] = cfg['critical']
+    out[7] = cfg['hist']
+    out[8] = level
+    out[9] = 1
+    out[10] = event
+    struct.pack_into('<f', out, 11, F32(volume))
+    struct.pack_into('<I', out, 20, generation)
+    struct.pack_into('<I', out, 28, crc32(bytes(out[:28])))
+    return bytes(out)
+
+
+def decode_alert_record(raw):
+    """Copia de alerts::decodeRecord() (magic, versao e CRC)."""
+    if len(raw) != ALERT_RECORD_SIZE:
+        return None
+    if struct.unpack('<I', raw[0:4])[0] != ALERT_RECORD_MAGIC:
+        return None
+    if raw[4] != ALERT_RECORD_VERSION:
+        return None
+    if struct.unpack('<I', raw[28:32])[0] != crc32(raw[:28]):
+        return None
+    return {'risk': raw[5], 'critical': raw[6], 'hist': raw[7], 'level': raw[8]}
+
+
+# ---------------------------------------------------------------------------
+#  /status: formato e tamanho da mensagem (copia de include/telegram_text.h)
+#
+#  A linha de rede entra imediatamente antes da linha de firmware. Aqui tambem
+#  se confere que a mensagem do pior caso cabe em TG_MESSAGE_MAX e que o
+#  formulario do POST (kFormCapacity, em src/telegram.cpp) comporta o texto
+#  depois do URL-encoding - os dois limites que precisam andar juntos.
+# ---------------------------------------------------------------------------
+def read_src(name):
+    path = os.path.join(HERE, '..', '..', 'src', name)
+    with open(path, encoding='utf-8', errors='replace') as handle:
+        return handle.read()
+
+
+TG_MESSAGE_MAX = int(
+    read_const('TG_MESSAGE_MAX', read_header('telegram_text.h')))
+FORM_CAPACITY = int(
+    re.search(r'kFormCapacity\s*=\s*(\d+)\s*;',
+              read_src('telegram.cpp')).group(1))
+RATE_STABLE_LPM = read_const('RATE_STABLE_LPM', read_header('rate.h'))
+
+BADGES = {
+    'RISK': '\u26a0\ufe0f <b>ATEN\u00c7\u00c3O</b>',
+    'CRITICAL': '\u203c\ufe0f <b>CR\u00cdTICO</b>',
+    'NORMAL': '\u2705 <b>NORMAL</b>',
+}
+
+
+def grouped(value):
+    """Copia de formatGroupedLong (separador de milhar por ponto)."""
+    value = int(value)
+    text = str(abs(value))
+    parts = []
+    while len(text) > 3:
+        parts.insert(0, text[-3:])
+        text = text[:-3]
+    parts.insert(0, text)
+    return ('-' if value < 0 else '') + '.'.join(parts)
+
+
+def liters_keycap(liters):
+    """Copia de formatLitersKeycap: cada digito vira ASCII + U+FE0F + U+20E3."""
+    value = int(liters + 0.5) if liters >= 0 else int(liters - 0.5)
+    out = []
+    for char in grouped(value):
+        out.append(char + '\ufe0f\u20e3' if char.isdigit() else char)
+    return ''.join(out)
+
+
+def rate_text(liters_per_minute, has_rate):
+    """Copia de formatRate."""
+    if not has_rate:
+        return 'sem base'
+    if -RATE_STABLE_LPM < liters_per_minute < RATE_STABLE_LPM:
+        return '\u2192 est\u00e1vel'
+    arrow = '\u2191' if liters_per_minute > 0 else '\u2193'
+    return '%s %s L/min' % (arrow, grouped(int(abs(liters_per_minute) + 0.5)))
+
+
+def uptime_text(seconds):
+    """Copia de formatUptime."""
+    days = seconds // 86400
+    hours = (seconds // 3600) % 24
+    minutes = (seconds // 60) % 60
+    if days > 0:
+        return '%dd %dh %dm' % (days, hours, minutes)
+    if hours > 0:
+        return '%dh %dm' % (hours, minutes)
+    return '%dm' % minutes
+
+
+def status_row(label, has_data, low, high):
+    """Copia de formatStatusRow (rotulo com 8 colunas, valores com 7)."""
+    if has_data:
+        low_text = grouped(int(low + 0.5) if low >= 0 else int(low - 0.5))
+        high_text = grouped(int(high + 0.5) if high >= 0 else int(high - 0.5))
+    else:
+        low_text = high_text = '-'
+    return '%-8s|%7s |%7s |' % (label, low_text, high_text)
+
+
+def status_table(rows):
+    """Copia de formatStatusTable (bloco <pre>).
+
+    O rotulo do cabecalho leva um ESPACO no literal: "Período" tem 7 caracteres
+    mas 8 bytes em UTF-8, entao %-8s nao o preencheria (ver o comentario no
+    header).
+    """
+    body = '\n'.join(status_row(*row) for row in rows)
+    return ('<pre>%-8s|%7s |%7s |\n'
+            '--------|--------|--------|\n'
+            '%s</pre>' % ('Per\u00edodo ', '    M\u00edn', '    M\u00e1x', body))
+
+
+def wifi_line(ssid, rssi):
+    """Copia de formatWifiLine (linha nova do /status)."""
+    if not ssid:
+        return 'Rede wi-fi: sem conex\u00e3o'
+    return 'Rede wi-fi: %s RSSI: %d dBm' % (ssid, rssi)
+
+
+def status_message(data):
+    """Copia de buildStatusMessage (com a linha de rede antes do firmware)."""
+    table = status_table(data['rows'])
+    rate = rate_text(data['rate'], data['has_rate'])
+    wifi = wifi_line(data['ssid'], data['rssi'])
+    uptime = uptime_text(data['uptime'])
+    if not data['has_level']:
+        return ('Volume atual: sem leitura\n'
+                '\n'
+                'Tend\u00eancia (5 min): %s\n'
+                '\n'
+                '%s\n'
+                '%s\n'
+                'Vers\u00e3o: %s\n'
+                'Uptime: %s' % (rate, table, wifi, data['version'], uptime))
+    return ('Volume atual: %s\n'
+            '\n'
+            '%s\n'
+            '\n'
+            'Tend\u00eancia (5 min): %s\n'
+            '\n'
+            '%s\n'
+            '%s\n'
+            'Vers\u00e3o: %s\n'
+            'Uptime: %s' % (BADGES[data['level']], liters_keycap(data['volume']),
+                            rate, table, wifi, data['version'], uptime))
+
+
+def url_encoded_length(text):
+    """Tamanho do texto depois do urlEncode() de src/telegram.cpp."""
+    total = 0
+    for byte in text.encode('utf-8'):
+        safe = (chr(byte).isalnum() and byte < 128) or chr(byte) in '-_.~'
+        total += 1 if safe else 3
+    return total
+
+
+# ---------------------------------------------------------------------------
+#  /w: limites vigentes e estado atual (copia de buildWarningsLimits)
+#
+#  Layout conferido caractere a caractere: alinhamento por ESPACOS (sem <pre>),
+#  titulo em negrito, referencia de 100% na primeira linha e o volume em
+#  digitos-emoji no fim, separado por uma linha em branco.
+# ---------------------------------------------------------------------------
+def warnings_limits(cfg, level, volume, has_volume):
+    reference = grouped(int(alert_reference() + 0.5))
+    risk = grouped(int(enter_risk_liters(cfg) + 0.5))
+    critical = grouped(int(enter_critical_liters(cfg) + 0.5))
+    lines = [
+        'Refer\u00eancia:  100%% = %s L' % reference,
+        'Aten\u00e7\u00e3o: \u26a0\ufe0f %d%% = %s L' % (cfg['risk'], risk),
+        'Cr\u00edtico:    \u203c\ufe0f  %d%% = %s L' % (cfg['critical'], critical),
+        'Margem retorno: %d pontos %%' % cfg['hist'],
+    ]
+    if not has_volume:
+        lines.append('Volume atual:  sem leitura')
+        return '\n'.join(lines)
+    lines.append('Volume atual:  %s' % BADGES[level])
+    return '\n'.join(lines) + '\n\n' + liters_keycap(volume)
+
+
+def warnings_message(cfg, level, volume, has_volume):
+    """Copia de buildWarningsMessage (titulo em negrito + bloco)."""
+    return '<b>Alertas de n\u00edvel</b>\n' + warnings_limits(
+        cfg, level, volume, has_volume)
+
+
+# ---------------------------------------------------------------------------
+#  /h: a lista de comandos e' lida do proprio telegram_text.h
+#
+#  O texto do /help nao tem algoritmo: o teste le os literais do header e confere
+#  que TODO token aceito pelo parser aparece na lista (comando que nao aparece no
+#  /help nao existe para o operador) e que a mensagem cabe no limite.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+#  Literais de um TG_TEXT(...) do header
+#
+#  Le apenas as strings entre parenteses da chamada (para no primeiro token que
+#  nao e' literal), decodifica \n e \" e devolve o texto final. Serve para
+#  conferir mensagens cujo conteudo E' a especificacao (/h e aviso de boot).
+# ---------------------------------------------------------------------------
+def tg_text_literals(function_name):
+    text = read_header('telegram_text.h')
+    match = re.search(function_name + r'\s*\(', text)
+    if match is None:
+        raise SystemExit('funcao %s nao encontrada em telegram_text.h'
+                         % function_name)
+    body = text[text.index('TG_TEXT(', match.end()) + len('TG_TEXT('):]
+    parts = []
+    index = 0
+    while index < len(body):
+        while index < len(body) and body[index] in ' \t\r\n':
+            index += 1
+        if index >= len(body) or body[index] != '"':
+            break
+        index += 1
+        chunk = []
+        while body[index] != '"':
+            if body[index] == '\\':
+                chunk.append(body[index])
+                chunk.append(body[index + 1])
+                index += 2
+                continue
+            chunk.append(body[index])
+            index += 1
+        parts.append(''.join(chunk))
+        index += 1
+    return ''.join(parts).replace('\\n', '\n').replace('\\"', '"')
+
+
+def help_text_from_header():
+    return tg_text_literals('buildHelpMessage')
+
+
+def parser_command_tokens():
+    text = read_header('telegram_text.h')
+    return sorted(set(re.findall(r'tgMatchCommand\(out,\s*"(/[^"]+)"\)', text)))
+
+
+# ---------------------------------------------------------------------------
+#  Aviso de boot: tres linhas, SEM volume
+#
+#  O aviso sai ~1 s apos o reboot, quando a media movel ainda esta cheia de
+#  amostras da energizacao; por isso o volume nao entra nele (ver o comentario de
+#  buildBootMessage em telegram_text.h). Este teste le o formato do header e
+#  falha se a linha de volume voltar.
+# ---------------------------------------------------------------------------
+def boot_format_from_header():
+    return tg_text_literals('buildBootMessage')
+
+
+def boot_message(reason, version, note=''):
+    """Copia de buildBootMessage (tres linhas + nota opcional)."""
+    return 'Reiniciado.\nMotivo: %s\nVersão: %s%s%s' % (
+        reason, version, '\n' if note else '', note)
+
+
 def main():
     failures = 0
 
@@ -203,27 +642,80 @@ def main():
     check(small.count == 5 and abs(small.average() - 7.0) < 1e-6,
           'janela de 5 amostras (5..9 apos descartar 1..4)')
 
-    print('\n== volume::compute ==')
-    v, s, lv, li = volume_compute(0)
-    check(li == 0.0 and lv == 0.0, 'ADC 0 -> volume 0')
-    v, s, lv, li = volume_compute(1023)
-    check(abs(v - 3.3) < 1e-4 and abs(s - 3000.0) < 1e-3
-          and abs(lv - (3000.0 - 50.0) / 1.05) < 1e-2
-          and abs(li - (3000.0 - 50.0) / 1.05 * 41.52) < 0.1,
-          'ADC 1023 -> 3,3 V | 3000 mm | nivel 2809,52 mm | 116651,4 L')
-    v, s, lv, li = volume_compute(17)
-    check(lv == 0.0 and li == 0.0 and s < 50.0,
-          'abaixo do offset: nivel e volume limitados a zero (CRITICAL)')
+    print('\n== volume: curva mV -> L ==')
+    check(len(CAL_POINTS) == 11,
+          '11 pontos de calibracao lidos de src/volume.cpp (%d)' % len(CAL_POINTS))
 
-    print('\n== comparacao com o programa original (inteiros) ==')
+    ok = True
+    for mv, liters in CAL_POINTS:
+        got = liters_for_mv(mv)
+        if abs(got - liters) > 0.01:
+            ok = False
+            print('        ponto %.2f mV -> %.1f L (esperado %.1f L)'
+                  % (mv, got, liters))
+    check(ok, 'cada ponto da tabela devolve o volume de referencia exato')
+
+    ok = True
+    for i in range(1, len(CAL_POINTS)):
+        (x0, y0), (x1, y1) = CAL_POINTS[i - 1], CAL_POINTS[i]
+        mid_mv, mid_liters = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        got = liters_for_mv(mid_mv)
+        if abs(got - mid_liters) > 0.5:
+            ok = False
+            print('        meio do trecho %d: %.2f mV -> %.1f L (esperado %.1f L)'
+                  % (i, mid_mv, got, mid_liters))
+    check(ok, 'interpolacao linear por trechos entre pontos adjacentes')
+
+    zero_ok = (liters_for_mv(0.0) == 0.0 and liters_for_mv(50.0) == 0.0
+               and liters_from_mv(106.0) == 0.0
+               and volume_compute(0, 0.0)[2] == 0.0)
+    check(zero_ok, 'abaixo de 106,46 mV: volume limitado a zero')
+
+    top = CAL_POINTS[-1][1]
+    check(abs(liters_for_mv(1100.0) - top) < 0.01
+          and abs(liters_for_mv(3300.0) - top) < 0.01,
+          'acima de 1092,52 mV: curva satura em %.0f L (sem extrapolacao)' % top)
+
+    check(abs(liters_from_mv(1092.52) - MAX_OPERATIONAL_LITERS) < 0.01
+          and abs(liters_from_mv(3300.0) - MAX_OPERATIONAL_LITERS) < 0.01,
+          'limite operacional de %.0f L aplicado sobre a curva' % MAX_OPERATIONAL_LITERS)
+    check(liters_from_mv(1049.0) < MAX_OPERATIONAL_LITERS
+          and liters_from_mv(1051.0) == MAX_OPERATIONAL_LITERS,
+          'o teto entra em vigor em ~1049,7 mV')
+
+    ok = True
+    for mv, liters in CAL_POINTS:
+        got = mv_for_liters(liters)
+        if abs(got - mv) > 0.01:
+            ok = False
+            print('        inverso do ponto %.1f L -> %.2f mV (esperado %.2f mV)'
+                  % (liters, got, mv))
+    check(ok, 'mv_for_liters e o inverso da curva nos 11 pontos')
+
+    print('        nivel -> ADC -> litros (erro de quantizacao do ADC)')
+    worst_sim, sim_ok = 0.0, True
+    for level in range(0, 1001, 100):
+        counts = int(level_mm_to_adc(float(level)) + 0.5)
+        _, _, liters = volume_compute(counts, mv_from_adc(counts))
+        expected = level * LITERS_PER_MM
+        error = liters - expected
+        worst_sim = max(worst_sim, abs(error))
+        if abs(error) > 1900.0:
+            sim_ok = False
+        print('        %4d mm -> ADC %3d -> %8.1f L (esperado %8.1f L, dif %+7.1f L)'
+              % (level, counts, liters, expected, error))
+    print('        maior erro de quantizacao: %.1f L' % worst_sim)
+    check(sim_ok, 'simulador reproduz o nivel dentro do erro do ADC (< 1.900 L)')
+
+    print('\n== referencia historica: cadeia antiga no mesmo ponto de tensao ==')
     worst = 0.0
-    for adc in (17, 100, 342, 500, 750, 900, 1023):
-        _, _, level, liters = volume_compute(adc)
-        ref = original_liters(adc)
-        worst = max(worst, abs(liters - ref))
-        print('        ADC %4d: novo=%9.1f L   original=%9d L   dif=%+.1f L'
-              % (adc, liters, ref, liters - ref))
-    print('        maior diferenca: %.1f L (truncamento dos long do original)' % worst)
+    for mv, liters in CAL_POINTS:
+        adc = int(mv * (ADC_MAX / (ADC_VREF * 1000.0)) + 0.5)
+        legacy = original_liters(adc)
+        worst = max(worst, abs(liters - legacy))
+        print('        %7.2f mV (ADC %3d): curva=%8.1f L  antiga=%8d L  dif=%+8.1f L'
+              % (mv, adc, liters, legacy, liters - legacy))
+    print('        maior correcao aplicada: %.1f L' % worst)
 
     print('\n== publish_policy::decide (Etapa 2) ==')
     policy = {
@@ -314,6 +806,303 @@ def main():
     boot.step(1000, 400.0, False)
     check(boot.pending == 1 and boot.published == 0,
           'primeira leitura sem conexao: vai para a fila (FIRST)')
+
+    print('\n== alertas: referencia de 100% e percentuais ==')
+    check(abs(alert_reference() - 40000.0) < 1e-3,
+          'referencia de 100%% = %.0f L (nao mais os 116.651 L antigos)'
+          % alert_reference())
+
+    cfg = {
+        'risk': int(read_const('ALERT_DEFAULT_RISK_PCT')),
+        'critical': int(read_const('ALERT_DEFAULT_CRITICAL_PCT')),
+        'hist': int(read_const('ALERT_DEFAULT_HIST_PCT')),
+    }
+    check(cfg == {'risk': 60, 'critical': 30, 'hist': 5},
+          'percentuais de fabrica lidos de config.h: 60/30/5')
+    check(abs(enter_risk_liters(cfg) - 24000.0) < 1e-3
+          and abs(enter_critical_liters(cfg) - 12000.0) < 1e-3,
+          'atencao 60%% -> %.0f L | critico 30%% -> %.0f L'
+          % (enter_risk_liters(cfg), enter_critical_liters(cfg)))
+    check(abs(recover_risk_liters(cfg) - 26000.0) < 1e-3
+          and abs(recover_critical_liters(cfg) - 14000.0) < 1e-3,
+          'recuperacao: 65%% -> %.0f L | 35%% -> %.0f L'
+          % (recover_risk_liters(cfg), recover_critical_liters(cfg)))
+
+    raw = encode_alert_record(cfg, RISK, RISK_ENTERED, 23456.0, 42)
+    decoded = decode_alert_record(raw)
+    check(decoded is not None
+          and decoded['risk'] == cfg['risk']
+          and decoded['critical'] == cfg['critical']
+          and decoded['hist'] == cfg['hist']
+          and decoded['level'] == RISK,
+          'percentuais 60/30/5 sobrevivem ao registro WCFG de 32 B')
+    check(abs(enter_risk_liters(decoded) - 24000.0) < 1e-3
+          and abs(enter_critical_liters(decoded) - 12000.0) < 1e-3,
+          'litros recalculados com a referencia nova a partir dos percentuais lidos')
+
+    corrupted = bytearray(raw)
+    corrupted[5] = 55
+    check(decode_alert_record(bytes(corrupted)) is None,
+          'registro com percentual alterado (CRC invalido) e recusado')
+
+    other = {'risk': 50, 'critical': 25, 'hist': 10}
+    check(abs(enter_risk_liters(other) - 20000.0) < 1e-3
+          and abs(enter_critical_liters(other) - 10000.0) < 1e-3
+          and abs(recover_risk_liters(other) - 24000.0) < 1e-3
+          and other['risk'] == 50 and other['critical'] == 25
+          and other['hist'] == 10,
+          '50/25/10 -> 20.000/10.000/24.000 L, percentuais preservados')
+
+    state, events = NORMAL, []
+    for volume in (24001.0, 24000.0, 12000.0, 14000.0, 26000.0):
+        state, event = alert_step(state, cfg, volume)
+        events.append(event)
+    check(events == [NONE_EVENT, RISK_ENTERED, CRITICAL_ENTERED,
+                     CRITICAL_RECOVERED, RISK_RECOVERED] and state == NORMAL,
+          'transicoes com a referencia de 40.000 L '
+          '(24.001/24.000/12.000/14.000/26.000 L)')
+
+    # -----------------------------------------------------------------------
+    #  Cenarios do simulador: constantes reais de config.h x curva nova
+    # -----------------------------------------------------------------------
+    print('\n== cenarios do simulador (config.h x curva nova) ==')
+    names = ('SIM_CONSTANT_LEVEL_MM', 'SIM_FILLING_START_MM', 'SIM_FILLING_END_MM',
+             'SIM_DRAINING_START_MM', 'SIM_DRAINING_END_MM',
+             'SIM_OSCILLATING_CENTER_MM', 'SIM_OSCILLATING_AMPLITUDE_MM',
+             'SIM_CRITICAL_LEVEL_MM', 'SIM_RECOVERY_START_MM',
+             'SIM_RECOVERY_END_MM')
+    sim = {name: read_const(name) for name in names}
+    # Topo da curva em mm: o ultimo ponto do ensaio (1000 mm). O arredondamento
+    # evita que 41520/41.52 (= 999,9999... em ponto flutuante) reprove o limite.
+    top_mm = round(CAL_POINTS[-1][1] / LITERS_PER_MM, 6)
+    level_names = tuple(n for n in names if not n.endswith('_AMPLITUDE_MM'))
+    check(all(0.0 <= sim[name] <= top_mm for name in level_names)
+          and 0.0 < sim['SIM_OSCILLATING_AMPLITUDE_MM'] <= top_mm,
+          'niveis dos cenarios dentro da faixa calibrada (0..%.0f mm)' % top_mm)
+    check(sim['SIM_OSCILLATING_CENTER_MM'] + sim['SIM_OSCILLATING_AMPLITUDE_MM'] <= top_mm
+          and sim['SIM_OSCILLATING_CENTER_MM'] - sim['SIM_OSCILLATING_AMPLITUDE_MM'] >= 0.0,
+          'OSCILLATING inteiro na faixa calibrada')
+    check(sim['SIM_DRAINING_END_MM'] < sim['SIM_DRAINING_START_MM'],
+          'DRAINING desce (pre-requisito do CYCLE)')
+
+    def sample_liters(level_mm):
+        """Caminho completo do simulador: nivel -> ADC -> mV -> litros."""
+        counts = int(level_mm_to_adc(level_mm) + 0.5)
+        return volume_compute(counts, mv_from_adc(counts))[2]
+
+    check(sample_liters(0.0) == 0.0
+          and sample_liters(top_mm) == MAX_OPERATIONAL_LITERS,
+          'fundo da faixa -> 0 L | topo da faixa -> teto de %.0f L'
+          % MAX_OPERATIONAL_LITERS)
+    top_mv = mv_from_adc(int(level_mm_to_adc(top_mm) + 0.5))
+    check(abs(top_mv - CAL_POINTS[-1][0]) < 4.0,
+          'topo da faixa gera a tensao do ultimo ponto (%.2f mV, %d contagens)'
+          % (top_mv, int(level_mm_to_adc(top_mm) + 0.5)))
+
+    drain_ms = read_const('SIM_CYCLE_DRAIN_MS')
+    fill_ms = read_const('SIM_CYCLE_FILL_MS')
+
+    def cycle_level(phase_ms):
+        if phase_ms < drain_ms:
+            t = phase_ms / drain_ms
+            return (sim['SIM_DRAINING_START_MM']
+                    + (sim['SIM_DRAINING_END_MM'] - sim['SIM_DRAINING_START_MM']) * t)
+        t = (phase_ms - drain_ms) / fill_ms
+        return (sim['SIM_DRAINING_END_MM']
+                + (sim['SIM_DRAINING_START_MM'] - sim['SIM_DRAINING_END_MM']) * t)
+
+    state, cycle_events, cycle_times = NORMAL, [], {}
+    for second in range(0, int((drain_ms + fill_ms) / 1000.0) + 1):
+        state, event = alert_step(state, cfg, sample_liters(cycle_level(second * 1000.0)))
+        if event != NONE_EVENT:
+            cycle_events.append(event)
+            cycle_times[event] = second
+    ordered = [RISK_ENTERED, CRITICAL_ENTERED, CRITICAL_RECOVERED, RISK_RECOVERED]
+    check(cycle_events == ordered,
+          'CYCLE mantem os quatro avisos em um ciclo (%s)' % ', '.join(
+              '%s em %ss' % (name, cycle_times.get(name, '?'))
+              for name in ordered))
+
+    period_ms = read_const('SIM_OSCILLATING_PERIOD_MS')
+    state, osc_events = NORMAL, []
+    for second in range(0, int(period_ms / 1000.0) + 1):
+        level = (sim['SIM_OSCILLATING_CENTER_MM']
+                 + sim['SIM_OSCILLATING_AMPLITUDE_MM']
+                 * math.sin(2.0 * math.pi * second * 1000.0 / period_ms))
+        state, event = alert_step(state, cfg, sample_liters(level))
+        if event != NONE_EVENT:
+            osc_events.append(event)
+    check(CRITICAL_ENTERED not in osc_events
+          and RISK_ENTERED in osc_events and RISK_RECOVERED in osc_events
+          and all(e in (RISK_ENTERED, RISK_RECOVERED) for e in osc_events),
+          'OSCILLATING continua cruzando apenas a atencao (%d transicoes)'
+          % len(osc_events))
+
+    # -----------------------------------------------------------------------
+    #  /status: linha de rede e limites de buffer
+    # -----------------------------------------------------------------------
+    print('\n== /status: linha de rede wi-fi ==')
+    check(wifi_line('Bavi_NET_2G', -67) == 'Rede wi-fi: Bavi_NET_2G RSSI: -67 dBm',
+          'conectado: "Rede wi-fi: <SSID> RSSI: -yy dBm"')
+    check(wifi_line('', 0) == 'Rede wi-fi: sem conex\u00e3o',
+          'sem conexao: linha fixa, sem RSSI')
+
+    worst = {
+        'has_level': True,
+        'volume': 41520.0,
+        'level': 'CRITICAL',
+        'has_rate': True,
+        'rate': -9999.0,
+        'rows': [('Hoje', True, 29064.0, 41520.0),
+                 ('Ontem', True, 29064.0, 41520.0),
+                 ('7 dias', True, 29064.0, 41520.0),
+                 ('30 dias', True, 29064.0, 41520.0)],
+        'ssid': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+        'rssi': -100,
+        'version': '9.9.9',
+        'uptime': 0xFFFFFFFF,
+    }
+    message = status_message(worst)
+    size = len(message.encode('utf-8'))
+    check('RSSI: -100 dBm\nVers\u00e3o: 9.9.9' in message,
+          'a linha de rede fica imediatamente antes da linha de versao')
+    check('Firmware' not in message,
+          'o termo antigo (Firmware) nao aparece mais no /status')
+    check(size < TG_MESSAGE_MAX,
+          '/status do pior caso cabe em TG_MESSAGE_MAX (%d de %d bytes)'
+          % (size, TG_MESSAGE_MAX))
+
+    prefix = len('chat_id=-1001234567890&parse_mode=HTML&text=')
+    encoded = url_encoded_length(message)
+    check(prefix + encoded < FORM_CAPACITY,
+          'pior caso depois do URL-encoding cabe no formulario (%d de %d bytes)'
+          % (prefix + encoded, FORM_CAPACITY))
+    check(FORM_CAPACITY >= 3 * TG_MESSAGE_MAX + 64,
+          'kFormCapacity acompanha TG_MESSAGE_MAX (%d >= %d)'
+          % (FORM_CAPACITY, 3 * TG_MESSAGE_MAX + 64))
+
+    offline = status_message({
+        'has_level': False, 'volume': 0.0, 'level': 'NORMAL',
+        'has_rate': False, 'rate': 0.0,
+        'rows': [('Hoje', False, 0.0, 0.0)] * 4,
+        'ssid': '', 'rssi': 0, 'version': '9.9.9', 'uptime': 60,
+    })
+    check('Rede wi-fi: sem conex\u00e3o\nVers\u00e3o: 9.9.9' in offline,
+          'sem conexao e sem leitura: a linha continua antes da versao')
+
+    tabela = status_table([('Hoje', True, 36047.0, 40000.0),
+                           ('Ontem', True, 1850.0, 37383.0),
+                           ('7 dias', True, 1850.0, 103780.0),
+                           ('30 dias', True, 1850.0, 103780.0)])
+    esperado_tabela = ('<pre>Per\u00edodo |    M\u00edn |    M\u00e1x |\n'
+                       '--------|--------|--------|\n'
+                       'Hoje    | 36.047 | 40.000 |\n'
+                       'Ontem   |  1.850 | 37.383 |\n'
+                       '7 dias  |  1.850 |103.780 |\n'
+                       '30 dias |  1.850 |103.780 |</pre>')
+    check(tabela == esperado_tabela,
+          '/status: coluna do periodo com 8 colunas (rotulo + separador)')
+    if tabela != esperado_tabela:
+        print('        esperado: %r' % esperado_tabela)
+        print('        obtido:   %r' % tabela)
+
+    # -----------------------------------------------------------------------
+    #  /w: layout dos limites (espacos, linhas em branco e negrito)
+    # -----------------------------------------------------------------------
+    print('\n== /w: limites e estado ==')
+    digitos = ''.join(d + '\ufe0f\u20e3' for d in '39') + '.' + \
+              ''.join(d + '\ufe0f\u20e3' for d in '998')
+    check(liters_keycap(39998.0) == digitos,
+          'volume do /w em digitos-emoji (39.998)')
+
+    esperado = ('<b>Alertas de n\u00edvel</b>\n'
+                'Refer\u00eancia:  100% = 40.000 L\n'
+                'Aten\u00e7\u00e3o: \u26a0\ufe0f 60% = 24.000 L\n'
+                'Cr\u00edtico:    \u203c\ufe0f  30% = 12.000 L\n'
+                'Margem retorno: 5 pontos %\n'
+                'Volume atual:  \u2705 <b>NORMAL</b>\n'
+                '\n' + digitos)
+    obtido = warnings_message(cfg, 'NORMAL', 39998.0, True)
+    check(obtido == esperado,
+          '/w reproduz o layout pedido (negrito, espacos e linha em branco)')
+    if obtido != esperado:
+        print('        esperado: %r' % esperado)
+        print('        obtido:   %r' % obtido)
+
+    check(len(obtido.encode('utf-8')) < TG_MESSAGE_MAX,
+          '/w cabe em TG_MESSAGE_MAX (%d de %d bytes)'
+          % (len(obtido.encode('utf-8')), TG_MESSAGE_MAX))
+
+    pior = {'risk': 100, 'critical': 99, 'hist': 100}
+    pior_texto = warnings_message(pior, 'CRITICAL', 41520.0, True)
+    check(len(pior_texto.encode('utf-8')) < TG_MESSAGE_MAX,
+          '/w no pior caso cabe em TG_MESSAGE_MAX (%d de %d bytes)'
+          % (len(pior_texto.encode('utf-8')), TG_MESSAGE_MAX))
+
+    sem_leitura = warnings_message(cfg, 'NORMAL', 0.0, False)
+    check('Volume atual:  sem leitura' in sem_leitura
+          and '\n\n' not in sem_leitura
+          and not sem_leitura.endswith('sem leitura\n'),
+          '/w sem leitura: linha final unica, sem bloco de digitos')
+
+    aplicado = 'Limites atualizados.\n' + warnings_limits(cfg, 'NORMAL',
+                                                          39998.0, True)
+    check(aplicado.startswith('Limites atualizados.\n')
+          and 'Alertas de n\u00edvel' not in aplicado
+          and 'Margem retorno: 5 pontos %' in aplicado,
+          '/w a c m: mesmo bloco de limites, sem o titulo')
+
+    # -----------------------------------------------------------------------
+    #  /h: lista completa (inclusive /reboot e /ota)
+    # -----------------------------------------------------------------------
+    print('\n== /h: lista de comandos ==')
+    ajuda = help_text_from_header()
+    tokens = parser_command_tokens()
+    check(tokens == ['/h', '/help', '/ota', '/reboot', '/s', '/status', '/w',
+                     '/warnings'],
+          'parser aceita 8 tokens (%s)' % ', '.join(tokens))
+
+    faltando = [token for token in tokens
+                if re.search(r'(?:^|[\s(])' + re.escape(token) + r'(?:[\s,)]|$)',
+                             ajuda, re.M) is None]
+    check(not faltando,
+          'todo comando aceito pelo parser aparece no /h (falta: %s)'
+          % (', '.join(faltando) if faltando else 'nenhum'))
+    linhas = ajuda.split('\n')
+    check(any(linha.startswith('/reboot - ') for linha in linhas),
+          '/h: /reboot em linha propria, com descricao')
+    check(any(linha.startswith('/ota - ') for linha in linhas),
+          '/h: /ota em linha propria, com descricao')
+
+    tamanho = len(ajuda.encode('utf-8'))
+    print('        /h: %d bytes de %d' % (tamanho, TG_MESSAGE_MAX))
+    check(tamanho < TG_MESSAGE_MAX, '/h cabe em TG_MESSAGE_MAX')
+    prefixo = len('chat_id=-1001234567890&parse_mode=HTML&text=')
+    codificado = url_encoded_length(ajuda)
+    check(prefixo + codificado < FORM_CAPACITY,
+          '/h depois do URL-encoding cabe no formulario (%d de %d bytes)'
+          % (prefixo + codificado, FORM_CAPACITY))
+
+    # -----------------------------------------------------------------------
+    #  Aviso de boot: tres linhas, sem volume
+    # -----------------------------------------------------------------------
+    print('\n== aviso de boot ==')
+    formato = boot_format_from_header()
+    check(formato == 'Reiniciado.\nMotivo: %s\nVersão: %s%s%s',
+          'aviso de boot = Reiniciado./Motivo/Versão (3 linhas + nota opcional)')
+    check('Volume' not in formato and '%s\n\n' not in formato,
+          'aviso de boot sem linha de volume nem bloco de digitos')
+
+    simples = boot_message('Reinício (/reboot)', '2.2.2')
+    check(simples == 'Reiniciado.\nMotivo: Reinício (/reboot)\nVersão: 2.2.2',
+          'aviso de boot renderizado: %r' % simples)
+    check('\u20e3' not in simples,
+          'aviso de boot sem digitos-emoji (nenhum volume no corpo)')
+
+    com_nota = boot_message('Energização', '2.2.2', 'OTA: não atualizado (x)')
+    check(com_nota.count('\n') == 3
+          and com_nota.endswith('\nOTA: não atualizado (x)'),
+          'a nota do /ota entra como quarta linha, depois da versao')
 
     print('\n%s (%d falha(s))'
           % ('TODOS OS TESTES PASSARAM' if failures == 0 else 'HOUVE FALHAS', failures))

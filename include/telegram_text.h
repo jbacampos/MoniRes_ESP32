@@ -44,9 +44,12 @@
 //  /reboot e /ota sao os unicos comandos SEM abreviacao e SEM argumentos:
 //  reiniciar e instalar firmware sao irreversiveis, entao "/r", "/reboot agora",
 //  "/reboot@Bot", "/ota agora" e "/ota@Bot" sao recusados pelo parser
-//  (TgCommand::None) e nem chegam a answerCommand(). Nenhum dos dois aparece no
-//  /help: a lista aprovada na B4.2.5 ja ocupa 363 dos 384 bytes de
-//  TG_MESSAGE_MAX, e acrescentar linhas exigiria rever esse limite.
+//  (TgCommand::None) e nem chegam a answerCommand(). Comando que nao aparece
+//  no /help nao existe para o operador: os dois constam la'. Com eles a lista
+//  completa passou a ser a MAIOR mensagem do firmware
+//  (~458 de 480 bytes de TG_MESSAGE_MAX, medido no teste de host), portanto
+//  acrescentar linhas exige revisar esse limite e o kFormCapacity que o
+//  acompanha.
 //
 //  As mensagens usam acentuacao em UTF-8 (o urlEncodeInto() de src/telegram.cpp
 //  codifica byte a byte) e separador de milhar com ponto nos litros.
@@ -61,7 +64,12 @@ enum class TgCommand : uint8_t {
 };
 
 // Tamanho maximo de uma mensagem enviada (texto puro, antes do URL-encoding).
-constexpr size_t TG_MESSAGE_MAX = 384;
+// 480 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
+// comandos (~458 B, medido no teste de host) - e tambem o /status no pior caso
+// (391 B). Como o urlEncode() expande cada byte nao seguro em 3 (espaco -> %20),
+// o formulario em src/telegram.cpp (kFormCapacity) e' dimensionado para 3 x este
+// valor + o prefixo do chat_id.
+constexpr size_t TG_MESSAGE_MAX = 480;
 
 // ---------------------------------------------------------------------------
 //  Comandos
@@ -354,8 +362,9 @@ inline void formatRate(float litersPerMinute, bool hasRate, char *out,
            (litersPerMinute > 0.0f) ? TG_TEXT("↑") : TG_TEXT("↓"), grouped);
 }
 
-// Nome do estado do nivel ("Normal", "Atenção", "Crítico"). Usado pelo aviso de
-// boot e pelos dois blocos do /w - uma unica fonte para os TRES textos.
+// Nome do estado do nivel em texto puro ("Normal", "Atenção", "Crítico"), sem
+// emoji e sem negrito. O aviso de boot e o /w usam alertLevelBadge(); este
+// helper atende texto corrido (logs e futuras mensagens que citem o nivel).
 inline const char *alertLevelName(alerts::Level level) {
   switch (level) {
     case alerts::Level::RISK:
@@ -369,7 +378,7 @@ inline const char *alertLevelName(alerts::Level level) {
 }
 
 // Emblema do nível: emoji + nome em negrito (parse_mode=HTML). Fonte unica do
-// NORMAL/ATENÇÃO/CRÍTICO do aviso de boot e das quatro mensagens de alerta.
+// NORMAL/ATENÇÃO/CRÍTICO do /status, do /w e das quatro mensagens de alerta.
 inline const char *alertLevelBadge(alerts::Level level) {
   switch (level) {
     case alerts::Level::RISK:
@@ -390,13 +399,19 @@ inline const char *alertLevelBadge(alerts::Level level) {
 struct TelegramStatusData {
   bool hasVolume = false;  // ha leitura AGORA (context.sampleValid)
   float volumeL = 0.0f;    // volume filtrado, em litros
-  // Estado de AGORA do tanque (o MESMO do aviso de boot): o emblema precisa do
+  // Estado de AGORA do tanque (o MESMO do /status): o emblema precisa do
   // volume filtrado E dos limites vigentes, por isso vem pronto do chamador.
   bool hasLevel = false;
   alerts::Level level = alerts::Level::NORMAL;
   // Taxa recente (include/rate.h), ja calculada pelo chamador.
   bool hasRate = false;
   float rateLpm = 0.0f;
+
+  // Rede Wi-Fi no momento da consulta, preenchida pelo CHAMADOR: esta camada e'
+  // pura e nao conhece a rede. SSID vazio = sem conexao (o RSSI entao nao tem
+  // significado e nao e' mostrado).
+  char wifiSsid[33] = {0};  // 32 caracteres (limite 802.11) + terminador
+  int16_t wifiRssi = 0;     // dBm (negativo), quando conectado
 
   bool hasToday = false;
   float todayMinL = 0.0f;
@@ -418,9 +433,12 @@ struct TelegramStatusData {
 // Uma linha da tabela: rotulo a esquerda, valores a direita. Periodo sem dados
 // mostra "-" (mantem as QUATRO linhas e o alinhamento). O rotulo fica a
 // esquerda (nao muda); cada VALOR leva um ESPACO a direita, logo antes do "|",
-// para nao encostar na barra. Colunas de 7: "Período"/"30 dias" e o maior
-// volume (116.651) cabem, com o POST ainda folgado no pior caso (medido: 617
-// de 640 B - cada espaco custa 3 B no encoding).
+// para nao encostar na barra.
+//
+// Larguras: rotulo com 8 colunas ("30 dias" e' o mais longo) e cada valor com 7.
+// "Período" tem 7 caracteres mas 8 BYTES em UTF-8: por isso o rotulo do
+// cabecalho leva um ESPACO no proprio literal (ver formatStatusTable) - com
+// %-8s ele nao seria preenchido e a coluna sairia uma casa menor.
 inline void formatStatusRow(const char *label, bool hasData, float minL,
                             float maxL, char *out, size_t outSize) {
   char low[12];
@@ -435,7 +453,7 @@ inline void formatStatusRow(const char *label, bool hasData, float minL,
     snprintf(high, sizeof(high), TG_TEXT("-"));
   }
 
-  snprintf(out, outSize, TG_TEXT("%-7s|%7s |%7s |"), label, low, high);
+  snprintf(out, outSize, TG_TEXT("%-8s|%7s |%7s |"), label, low, high);
 }
 
 // Bloco <pre> do /status. So dentro de <pre> o Telegram usa a fonte FIXA e
@@ -456,16 +474,31 @@ inline void formatStatusTable(const TelegramStatusData &data, char *out,
                   data.last30MaxL, last30, sizeof(last30));
 
   snprintf(out, outSize,
-           TG_TEXT("<pre>%-7s|%7s |%7s |\n"
-                   "-------|--------|--------|\n"
+           TG_TEXT("<pre>%-8s|%7s |%7s |\n"
+                   "--------|--------|--------|\n"
                    "%s\n%s\n%s\n%s</pre>"),
-           TG_TEXT("Período"), TG_TEXT("  Mín  "), TG_TEXT("  Máx  "), today,
+           TG_TEXT("Período "), TG_TEXT("    Mín"), TG_TEXT("    Máx"), today,
            yesterday, last7, last30);
 }
 
-// Mensagem do /status: o estado de AGORA (mesmo padrao do aviso de boot e das
-// mensagens de alerta: emblema, linha em branco, litros em digitos-emoji, linha
-// em branco), a taxa recente, a tabela de minimos e maximos, a versao e o uptime.
+// Linha de rede do /status: "Rede wi-fi: <SSID> RSSI: -67 dBm". Sem conexao a
+// linha continua existindo ("Rede wi-fi: sem conexão"), para o layout nao mudar
+// entre os dois estados. O SSID vem do chamador como texto simples; "%s" e' o
+// unico formato aplicado a ele, entao um '%' na rede nao tem efeito.
+inline void formatWifiLine(const TelegramStatusData &data, char *out,
+                           size_t outSize) {
+  if (data.wifiSsid[0] == '\0') {
+    snprintf(out, outSize, TG_TEXT("\nRede wi-fi: sem conexão"));
+    return;
+  }
+  snprintf(out, outSize, TG_TEXT("\nRede wi-fi: %s   RSSI: %d dBm"), data.wifiSsid,
+           static_cast<int>(data.wifiRssi));
+}
+
+// Mensagem do /status: o estado de AGORA (mesmo padrao das mensagens de alerta:
+// emblema, linha em branco, litros em digitos-emoji, linha em branco), a taxa
+// recente, a tabela de minimos e maximos, a REDE WI-FI (SSID e RSSI), a versao e
+// o uptime.
 inline void buildStatusMessage(const TelegramStatusData &data,
                                const char *version, uint32_t uptimeS, char *out,
                                size_t outSize) {
@@ -478,6 +511,9 @@ inline void buildStatusMessage(const TelegramStatusData &data,
   char rateText[24];
   formatRate(data.rateLpm, data.hasRate, rateText, sizeof(rateText));
 
+  char wifi[80];
+  formatWifiLine(data, wifi, sizeof(wifi));
+
   if (!data.hasLevel) {
     snprintf(out, outSize,
              TG_TEXT("Volume atual: sem leitura\n"
@@ -485,9 +521,10 @@ inline void buildStatusMessage(const TelegramStatusData &data,
                      "Tendência (5 min): %s\n"
                      "\n"
                      "%s\n"
-                     "Firmware: %s\n"
+                     "%s\n"
+                     "Versão: %s\n"
                      "Uptime: %s"),
-             rateText, table, version, uptime);
+             rateText, table, wifi, version, uptime);
     return;
   }
 
@@ -501,18 +538,22 @@ inline void buildStatusMessage(const TelegramStatusData &data,
                    "Tendência (5 min): %s\n"
                    "\n"
                    "%s\n"
-                   "Firmware: %s\n"
+                   "%s\n"
+                   "Versão: %s\n"
                    "Uptime: %s"),
-           alertLevelBadge(data.level), liters, rateText, table, version,
+           alertLevelBadge(data.level), liters, rateText, table, wifi, version,
            uptime);
 }
 
-// Mensagem do /help: somente os comandos que existem nesta etapa.
+// Mensagem do /help: todos os comandos que existem no firmware, na mesma ordem
+// do parser. /reboot e /ota entram sem abreviacao porque sao irreversiveis.
 inline void buildHelpMessage(char *out, size_t outSize) {
   snprintf(out, outSize,
            TG_TEXT("Comandos disponíveis:\n"
                    "/help ou /h - lista de comandos disponíveis\n"
                    "/status ou /s - situação atual do reservatório\n"
+                   "/reboot - reinicia o dispositivo\n"
+                   "/ota - verifica e instala nova versão (se disponível)\n"
                    "/warnings ou /w - limites e alertas de nível\n"
                    "  /w [a] [c] [m] - aplica limites percentuais de atenção, crítico e margem de retorno\n"
                    "    [a] = atenção (1 a 100)\n"
@@ -599,52 +640,34 @@ inline void buildOtaAbortMessage(char *out, size_t outSize) {
 // ---------------------------------------------------------------------------
 //  Aviso de boot
 // ---------------------------------------------------------------------------
-// Mesmo padrao visual e de conteudo do Monitora_DG:
+// Tres linhas fixas, SEM volume:
+//
 //   Reiniciado.
 //   Motivo: Energização
 //   Versão: 1.0.0
-//   Volume atual: ✅ <b>NORMAL</b>      (ou "Volume atual: sem leitura")
-//   <linha em branco>
-//   1️⃣0️⃣3️⃣.5️⃣8️⃣7️⃣                     (litros em digitos-emoji; some sem leitura)
+//
 // O texto usa acentuacao (UTF-8) como todas as mensagens do MoniRes; o motivo
 // vem da tabela unica de include/boot_reason.h.
 //
-// A linha do nivel e o estado AGORA (derivado do volume que o chamador passa),
-// nao o estado persistido: o reboot pode ter acontecido com o tanque em outro
-// nivel, e e essa a informacao que da contexto aos alertas que vierem depois
-// (inclusive o rebaseline silencioso de AlertMonitor, que nao envia mensagem).
-// `note` (opcional) entra como uma linha extra logo depois de "Versão:". O /ota
-// usa essa linha quando a verificacao rodou e nao instalou nada, para o operador
-// nao confundir a tentativa com um reinicio comum. Vazia ou nullptr = mensagem
-// exatamente como antes.
-inline void buildBootMessage(uint8_t bootReason, const char *version,
-                             alerts::Level level, bool hasVolume, float volumeL,
-                             char *out, size_t outSize,
-                             const char *note = nullptr) {
+// Por que nao ha volume aqui: o aviso sai na primeira consulta (~1 s apos o
+// boot), quando a media movel tem poucas amostras da fase de energizacao. Esse
+// numero nao e' o volume do tanque - pode sair instavel e, com o tanque no topo,
+// cair no teto operacional (40.000 L) por um viés de poucos mV. O volume de
+// AGORA e' o do /status, que responde com a janela do filtro cheia; as mensagens
+// de alerta trazem o volume do instante da transicao.
+//
+// `note` (opcional) entra como linha extra logo depois de "Versão:". O /ota usa
+// essa linha quando a verificacao rodou e nao instalou nada, para o operador nao
+// confundir a tentativa com um reinicio comum. Vazia ou nullptr = tres linhas.
+inline void buildBootMessage(uint8_t bootReason, const char *version, char *out,
+                             size_t outSize, const char *note = nullptr) {
   const bool hasNote = note != nullptr && note[0] != '\0';
-  const char *noteBreak = hasNote ? "\n" : "";
-  const char *noteText = hasNote ? note : "";
-
-  if (!hasVolume) {
-    snprintf(out, outSize,
-             TG_TEXT("Reiniciado.\n"
-                     "Motivo: %s\n"
-                     "Versão: %s%s%s\n"
-                     "Volume atual: sem leitura"),
-             bootReasonDescription(bootReason), version, noteBreak, noteText);
-    return;
-  }
-
-  char liters[48];
-  formatLitersKeycap(volumeL, liters, sizeof(liters));
   snprintf(out, outSize,
            TG_TEXT("Reiniciado.\n"
                    "Motivo: %s\n"
-                   "Versão: %s%s%s\n"
-                   "Volume atual: %s\n\n"
-                   "%s"),
-           bootReasonDescription(bootReason), version, noteBreak, noteText,
-           alertLevelBadge(level), liters);
+                   "Versão: %s%s%s"),
+           bootReasonDescription(bootReason), version, hasNote ? "\n" : "",
+           hasNote ? note : "");
 }
 
 // ---------------------------------------------------------------------------
@@ -669,65 +692,72 @@ inline const char *warningsErrorText(alerts::ConfigError error) {
   }
 }
 
-// Bloco comum aos modos do /w: os limites vigentes (em % e em litros) e o
-// estado atual.
+// Bloco comum aos modos do /w: referencia de 100%, os dois limites (percentual e
+// litros), a margem de retorno, o estado atual e o volume do instante em
+// digitos-emoji.
+//
+// Alinhamento por ESPACOS, sem <pre>: aqui nao ha tabela de colunas, e a fonte
+// proporcional das mensagens preserva os espacos digitados. O volume fecha a
+// mensagem no mesmo bloco de digitos-emoji do /status e das mensagens de alerta.
 inline void buildWarningsLimits(alerts::Config cfg, alerts::Level level,
                                 float volumeL, bool hasVolume, char *out,
                                 size_t outSize) {
+  char reference[24];
   char risk[24];
   char critical[24];
-  formatGroupedLong(
-      static_cast<long>(alerts::enterRiskLiters(cfg) + 0.5f), risk,
-      sizeof(risk));
+  formatGroupedLong(static_cast<long>(alerts::maxReferenceLiters() + 0.5f),
+                    reference, sizeof(reference));
+  formatGroupedLong(static_cast<long>(alerts::enterRiskLiters(cfg) + 0.5f),
+                    risk, sizeof(risk));
   formatGroupedLong(
       static_cast<long>(alerts::enterCriticalLiters(cfg) + 0.5f), critical,
       sizeof(critical));
 
-  char state[64];
-  if (hasVolume) {
-    char current[24];
-    formatGroupedLong(static_cast<long>(volumeL + 0.5f), current,
-                      sizeof(current));
-    snprintf(state, sizeof(state), TG_TEXT("%s - %s L"), alertLevelName(level),
-             current);
-  } else {
-    snprintf(state, sizeof(state), TG_TEXT("%s (sem leitura)"),
-             alertLevelName(level));
+  // Sem leitura nao existe volume para converter em digitos: a ultima linha
+  // fica so com o aviso e nao abre bloco nenhum.
+  if (!hasVolume) {
+    snprintf(out, outSize,
+             TG_TEXT("Referência:  100%% = %s L\n"
+                     "Atenção: ⚠️ %u%% = %s L\n"
+                     "Crítico:    ‼️  %u%% = %s L\n"
+                     "Margem retorno: %u pontos %%\n"
+                     "Volume atual:  sem leitura"),
+             reference, static_cast<unsigned>(cfg.riskPct), risk,
+             static_cast<unsigned>(cfg.criticalPct), critical,
+             static_cast<unsigned>(cfg.histPct));
+    return;
   }
 
+  char liters[48];
+  formatLitersKeycap(volumeL, liters, sizeof(liters));
   snprintf(out, outSize,
-           TG_TEXT("Atenção: %u%% = %s L\n"
-                   "Crítico: %u%% = %s L\n"
-                   "Margem retorno  : %u pontos\n"
-                   "Estado atual: %s"),
-           static_cast<unsigned>(cfg.riskPct), risk,
+           TG_TEXT("Referência:  100%% = %s L\n"
+                   "Atenção: ⚠️ %u%% = %s L\n"
+                   "Crítico:    ‼️  %u%% = %s L\n"
+                   "Margem retorno: %u pontos %%\n"
+                   "Volume atual:  %s\n"
+                   "\n"
+                   "%s"),
+           reference, static_cast<unsigned>(cfg.riskPct), risk,
            static_cast<unsigned>(cfg.criticalPct), critical,
-           static_cast<unsigned>(cfg.histPct), state);
+           static_cast<unsigned>(cfg.histPct), alertLevelBadge(level), liters);
 }
 
-// "/w" (sem argumentos): referencia, limites e estado atual.
+// "/w" (sem argumentos): titulo em negrito + o bloco acima.
 inline void buildWarningsMessage(alerts::Config cfg, alerts::Level level,
                                  float volumeL, bool hasVolume, char *out,
                                  size_t outSize) {
-  char limits[200];
+  char limits[240];
   buildWarningsLimits(cfg, level, volumeL, hasVolume, limits, sizeof(limits));
 
-  char reference[24];
-  formatGroupedLong(static_cast<long>(alerts::maxReferenceLiters() + 0.5f),
-                    reference, sizeof(reference));
-
-  snprintf(out, outSize,
-           TG_TEXT("Alertas de nível\n"
-                   "Referência (100%%): %s L\n"
-                   "%s"),
-           reference, limits);
+  snprintf(out, outSize, TG_TEXT("<b>Alertas de nível</b>\n%s"), limits);
 }
 
 // "/w lr lc hist" aceito.
 inline void buildWarningsAppliedMessage(alerts::Config cfg, alerts::Level level,
                                         float volumeL, bool hasVolume, char *out,
                                         size_t outSize) {
-  char limits[200];
+  char limits[240];
   buildWarningsLimits(cfg, level, volumeL, hasVolume, limits, sizeof(limits));
 
   snprintf(out, outSize, TG_TEXT("Limites atualizados.\n%s"), limits);

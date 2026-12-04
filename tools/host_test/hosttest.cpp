@@ -1,11 +1,16 @@
-// Teste de host (fora do firmware) dos modulos puros: MovingAverage e volume.
-// Compilado com clang++ junto com src/moving_average.cpp e src/volume.cpp.
+// Teste de host (fora do firmware) dos modulos puros: MovingAverage, a curva de
+// calibracao (volume), os alertas de nivel (referencia de 100% e percentuais) e o
+// texto do Telegram (/status com a linha de rede).
+// Compilado com clang++/g++ junto com src/moving_average.cpp e src/volume.cpp.
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 
+#include "alerts.h"
 #include "moving_average.h"
 #include "publish_policy.h"
+#include "telegram_text.h"
 #include "volume.h"
 
 namespace {
@@ -197,51 +202,391 @@ int main() {
   check(small.sampleCount() == 5 && near(small.average(), 7.0, 1e-6),
         "janela de 5 amostras (5..9 apos descartar 1..4)");
 
-  std::printf("\n== volume::compute ==\n");
+  std::printf("\n== volume: curva mV -> L ==\n");
 
-  const volume::Measurement zero = volume::compute(0);
-  check(zero.liters == 0.0f && zero.levelMm == 0.0f, "ADC 0 -> volume 0");
-
-  const volume::Measurement top = volume::compute(1023);
-  check(near(top.voltageV, 3.3, 1e-4) && near(top.sensorMm, 3000.0, 1e-3) &&
-            near(top.levelMm, (3000.0 - 50.0) / 1.05, 1e-3) &&
-            near(top.liters, (3000.0 - 50.0) / 1.05 * 41.52, 1e-2),
-        "ADC 1023 -> 3,3 V | 3000 mm | 2809,52 mm | 116651,4 L");
-
-  const volume::Measurement critical = volume::compute(17);
-  check(critical.levelMm == 0.0f && critical.liters == 0.0f &&
-            critical.sensorMm < 50.0f,
-        "abaixo do offset: nivel e volume limitados a zero (CRITICAL)");
-
-  bool roundTripOk = true;
-  const float levels[] = {0.0f, 200.0f, 1500.0f, 2500.0f};
-  for (float level : levels) {
-    const float adc = volume::levelMmToAdc(level);
-    const volume::Measurement m = volume::compute((uint16_t)(adc + 0.5f));
-    if (!near(m.levelMm, level, 1.0)) {
-      roundTripOk = false;
-      std::printf("        nivel %.0f mm -> ADC %.2f -> nivel %.2f mm\n", level,
-                  adc, m.levelMm);
+  // 1) Os 11 pontos do ensaio: cada tensao devolve exatamente o volume de
+  //    referencia (a interpolacao nao altera os nos da tabela).
+  bool pointsOk = (volume::kCalPointCount == 11);
+  for (size_t i = 0; i < volume::kCalPointCount; ++i) {
+    const volume::CalPoint &p = volume::kCalPoints[i];
+    const float got = volume::litersForMilliVolts(p.mv);
+    if (!near(got, p.liters, 0.01)) {
+      pointsOk = false;
+      std::printf("        ponto %2zu: %.2f mV -> %.1f L (esperado %.1f L)\n",
+                  i, (double)p.mv, (double)got, (double)p.liters);
     }
   }
-  check(roundTripOk, "levelMmToAdc/compute sao inversos (erro < 1 mm)");
+  check(pointsOk, "11 pontos de calibracao devolvem o volume de referencia");
 
-  std::printf("\n== comparacao com o programa original (inteiros) ==\n");
-  const int adcs[] = {17, 100, 342, 500, 750, 900, 1023};
-  double worstLiters = 0.0;
-  for (int adc : adcs) {
-    const volume::Measurement m = volume::compute((uint16_t)adc);
-    const long reference = originalLiters(adc);
-    const double delta = std::fabs((double)m.liters - (double)reference);
-    if (delta > worstLiters) {
-      worstLiters = delta;
+  // 2) Interpolacao linear entre pontos adjacentes: no meio do trecho, a media.
+  bool interpOk = true;
+  for (size_t i = 1; i < volume::kCalPointCount; ++i) {
+    const volume::CalPoint &a = volume::kCalPoints[i - 1];
+    const volume::CalPoint &b = volume::kCalPoints[i];
+    const float midMv = 0.5f * (a.mv + b.mv);
+    const float midLiters = 0.5f * (a.liters + b.liters);
+    const float got = volume::litersForMilliVolts(midMv);
+    if (!near(got, midLiters, 0.05)) {
+      interpOk = false;
+      std::printf("        meio do trecho %zu: %.2f mV -> %.1f L (esperado %.1f L)\n",
+                  i, (double)midMv, (double)got, (double)midLiters);
     }
-    std::printf("        ADC %4d: novo=%9.1f L   original=%9ld L   dif=%+.1f L\n",
-                adc, (double)m.liters, reference,
-                (double)m.liters - (double)reference);
   }
-  std::printf("        maior diferenca: %.1f L (truncamento dos long do original)\n",
-              worstLiters);
+  check(interpOk, "interpolacao linear por trechos entre pontos adjacentes");
+
+  // 3) Trecho 0..200 mm: usa os TRES pontos reais, sem piso artificial.
+  check(near(volume::litersForMilliVolts(114.0f), 4152.0, 0.01) &&
+            near(volume::litersForMilliVolts(117.0f),
+                 (117.0 - 106.46) / (114.00 - 106.46) * 4152.0, 0.5),
+        "trecho 0..200 mm interpolado com 0/100/200 mm (sem volume minimo fixo)");
+
+  // 4) Abaixo do primeiro ponto -> zero (fundo da curva).
+  check(volume::litersForMilliVolts(0.0f) == 0.0f &&
+            volume::litersForMilliVolts(50.0f) == 0.0f &&
+            volume::litersFromMilliVolts(106.0f) == 0.0f &&
+            volume::compute(0, 0.0f).liters == 0.0f,
+        "abaixo de 106,46 mV: volume limitado a zero");
+
+  // 5) Acima do ultimo ponto: a CURVA nao extrapola (41150/41520 mantidos).
+  check(near(volume::litersForMilliVolts(1100.0), 41520.0, 0.01) &&
+            near(volume::litersForMilliVolts(3300.0), 41520.0, 0.01),
+        "acima de 1092,52 mV: curva satura em 41.520 L, sem extrapolacao");
+
+  // 6) Limite OPERACIONAL de 40.000 L aplicado sobre a curva.
+  check(near(volume::litersFromMilliVolts(1092.52), 40000.0, 0.01) &&
+            near(volume::litersFromMilliVolts(3300.0), 40000.0, 0.01),
+        "limite operacional de 40.000 L (a curva continua em 41.520 L)");
+  check(volume::litersFromMilliVolts(1000.0f) < volume::kMaxOperationalLiters &&
+            near(volume::litersFromMilliVolts(1000.0f),
+                 volume::litersForMilliVolts(1000.0f), 0.01),
+        "abaixo do teto o volume passa sem corte (curva = operacional)");
+  check(volume::litersFromMilliVolts(1049.0f) < volume::kMaxOperationalLiters &&
+            volume::litersFromMilliVolts(1051.0f) == volume::kMaxOperationalLiters,
+        "o teto entra em vigor em ~1049,7 mV (1000 mm -> 41.520 L)");
+
+  // 7) Inverso da curva (usado pelo simulador) nos 11 pontos.
+  bool inverseOk = true;
+  for (size_t i = 0; i < volume::kCalPointCount; ++i) {
+    const volume::CalPoint &p = volume::kCalPoints[i];
+    const float got = volume::milliVoltsForLiters(p.liters);
+    if (!near(got, p.mv, 0.01)) {
+      inverseOk = false;
+      std::printf("        inverso do ponto %2zu: %.1f L -> %.2f mV (esperado %.2f mV)\n",
+                  i, (double)p.liters, (double)got, (double)p.mv);
+    }
+  }
+  check(inverseOk, "milliVoltsForLiters e' o inverso da curva nos 11 pontos");
+
+  // 8) Simulador: nivel geometrico -> contagem do ADC -> mV -> litros.
+  //    O erro e' o de quantizacao do ADC de 10 bits (1 contagem = 3,23 mV), que
+  //    na faixa de 0..100 mm vale ~1.780 L por contagem - o pior caso da curva.
+  std::printf("        nivel -> ADC -> litros (erro de quantizacao do ADC)\n");
+  bool simOk = true;
+  double worstSim = 0.0;
+  for (int level = 0; level <= 1000; level += 100) {
+    const float adc = volume::levelMmToAdc((float)level);
+    const uint16_t counts = static_cast<uint16_t>(adc + 0.5f);
+    const volume::Measurement m =
+        volume::compute(counts, volume::milliVoltsFromAdc(counts));
+    const double expected = (double)level * 41.52;
+    const double error = (double)m.liters - expected;
+    if (std::fabs(error) > worstSim) {
+      worstSim = std::fabs(error);
+    }
+    if (std::fabs(error) > 1900.0) {
+      simOk = false;
+    }
+    std::printf("        %4d mm -> ADC %3u -> %8.1f L (esperado %8.1f L, dif %+7.1f L)\n",
+                level, static_cast<unsigned>(counts), (double)m.liters,
+                expected, error);
+  }
+  std::printf("        maior erro de quantizacao: %.1f L\n", worstSim);
+  check(simOk, "simulador reproduz o nivel dentro do erro do ADC (< 1.900 L)");
+
+  std::printf("\n== referencia historica: cadeia antiga no mesmo ponto de tensao ==\n");
+  std::printf("        (a cadeia linear antiga nao participa da conversao; a comparacao\n");
+  std::printf("         documenta o tamanho da correcao aplicada pela curva nova)\n");
+  double worstCurve = 0.0;
+  for (size_t i = 0; i < volume::kCalPointCount; ++i) {
+    const volume::CalPoint &p = volume::kCalPoints[i];
+    const int adc =
+        static_cast<int>(p.mv * (volume::kAdcMaxCounts / (volume::kAdcReferenceV * 1000.0f)) + 0.5f);
+    const long legacy = originalLiters(adc);
+    const double delta = (double)p.liters - (double)legacy;
+    if (std::fabs(delta) > worstCurve) {
+      worstCurve = std::fabs(delta);
+    }
+    std::printf("        %7.2f mV (ADC %3d): curva=%8.1f L   antiga=%8ld L   dif=%+8.1f L\n",
+                (double)p.mv, adc, (double)p.liters, legacy, delta);
+  }
+  std::printf("        maior correcao: %.1f L\n", worstCurve);
+
+  // -------------------------------------------------------------------------
+  //  Alertas: referencia de 100% e percentuais configurados (Etapa 7)
+  // -------------------------------------------------------------------------
+  std::printf("\n== alertas: referencia de 100%% e percentuais ==\n");
+
+  check(near(alerts::maxReferenceLiters(), 40000.0, 1e-3),
+        "referencia de 100% = 40.000 L (nao mais os 116.651 L da escala antiga)");
+
+  alerts::Config cfg;
+  cfg.riskPct = 60;
+  cfg.criticalPct = 30;
+  cfg.histPct = 5;
+  check(alerts::validate(cfg) == alerts::ConfigError::OK,
+        "limites de fabrica 60/30/5 continuam validos");
+  check(near(alerts::enterRiskLiters(cfg), 24000.0, 1e-3) &&
+            near(alerts::enterCriticalLiters(cfg), 12000.0, 1e-3),
+        "atencao 60% -> 24.000 L | critico 30% -> 12.000 L");
+  check(near(alerts::recoverRiskLiters(cfg), 26000.0, 1e-3) &&
+            near(alerts::recoverCriticalLiters(cfg), 14000.0, 1e-3),
+        "recuperacao: 65% -> 26.000 L | 35% -> 14.000 L");
+
+  // Percentuais preservados na persistencia (registro WCFG de 32 B).
+  uint8_t raw[alerts::RECORD_SIZE] = {0};
+  alerts::Persisted saved;
+  saved.config = cfg;
+  saved.level = alerts::Level::RISK;
+  saved.pendingCount = 1;
+  saved.pendingEvent[0] = alerts::Event::RISK_ENTERED;
+  saved.pendingVolumeL[0] = 23456.0f;
+  alerts::encodeRecord(raw, saved, 42u);
+
+  alerts::Persisted loaded;
+  const bool decoded = alerts::decodeRecord(raw, loaded);
+  check(decoded && alerts::sameConfig(loaded.config, cfg) &&
+            loaded.level == alerts::Level::RISK,
+        "percentuais 60/30/5 sobrevivem ao registro persistido, intactos");
+  check(near(alerts::enterRiskLiters(loaded.config), 24000.0, 1e-3) &&
+            near(alerts::enterCriticalLiters(loaded.config), 12000.0, 1e-3),
+        "litros recalculados com a referencia nova usando os percentuais lidos");
+
+  // Outro conjunto: os litros acompanham o percentual configurado.
+  alerts::Config other;
+  other.riskPct = 50;
+  other.criticalPct = 25;
+  other.histPct = 10;
+  check(alerts::validate(other) == alerts::ConfigError::OK &&
+            near(alerts::enterRiskLiters(other), 20000.0, 1e-3) &&
+            near(alerts::enterCriticalLiters(other), 10000.0, 1e-3) &&
+            near(alerts::recoverRiskLiters(other), 24000.0, 1e-3) &&
+            other.riskPct == 50 && other.criticalPct == 25 && other.histPct == 10,
+        "50/25/10 -> 20.000/10.000/24.000 L, percentuais preservados");
+
+  // Transicoes com a referencia de 40.000 L (mesmas regras de histerese).
+  alerts::Level level = alerts::Level::NORMAL;
+  check(alerts::step(level, cfg, 24001.0f) == alerts::Event::NONE &&
+            level == alerts::Level::NORMAL,
+        "24.001 L: continua NORMAL");
+  check(alerts::step(level, cfg, 24000.0f) == alerts::Event::RISK_ENTERED,
+        "24.000 L (60%): atinge a atencao");
+  check(alerts::step(level, cfg, 12000.0f) == alerts::Event::CRITICAL_ENTERED,
+        "12.000 L (30%): atinge o critico");
+  check(alerts::step(level, cfg, 14000.0f) == alerts::Event::CRITICAL_RECOVERED,
+        "14.000 L (35%): recupera do critico");
+  check(alerts::step(level, cfg, 26000.0f) == alerts::Event::RISK_RECOVERED,
+        "26.000 L (65%): recupera da atencao");
+  check(level == alerts::Level::NORMAL, "estado volta a NORMAL no fim do ciclo");
+
+  // -------------------------------------------------------------------------
+  //  /status: linha de rede Wi-Fi imediatamente antes da versao
+  // -------------------------------------------------------------------------
+  std::printf("\n== /status: linha de rede wi-fi ==\n");
+
+  TelegramStatusData status;
+  status.hasVolume = true;
+  status.volumeL = 37368.0f;
+  status.hasLevel = true;
+  status.level = alerts::Level::NORMAL;
+  status.hasRate = true;
+  status.rateLpm = -1234.0f;
+  status.hasToday = true;
+  status.todayMinL = 29064.0f;
+  status.todayMaxL = 41520.0f;
+  status.hasYesterday = true;
+  status.hasLast7 = true;
+  status.hasLast30 = true;
+  status.yesterdayMinL = 29064.0f;
+  status.yesterdayMaxL = 41520.0f;
+  status.last7MinL = 29064.0f;
+  status.last7MaxL = 41520.0f;
+  status.last30MinL = 29064.0f;
+  status.last30MaxL = 41520.0f;
+  std::snprintf(status.wifiSsid, sizeof(status.wifiSsid), "%s", "Bavi_NET_2G");
+  status.wifiRssi = -67;
+
+  char wifi[80];
+  formatWifiLine(status, wifi, sizeof(wifi));
+  check(std::strcmp(wifi, "Rede wi-fi: Bavi_NET_2G RSSI: -67 dBm") == 0,
+        "conectado: \"Rede wi-fi: <SSID> RSSI: -yy dBm\"");
+
+  TelegramStatusData noWifi;
+  formatWifiLine(noWifi, wifi, sizeof(wifi));
+  check(std::strcmp(wifi, "Rede wi-fi: sem conexao") == 0 ||
+            std::strcmp(wifi, "Rede wi-fi: sem conex\u00e3o") == 0,
+        "sem conexao: linha fixa, sem RSSI");
+
+  char message[TG_MESSAGE_MAX];
+  buildStatusMessage(status, "2.1.4", 3u * 86400u + 4u * 3600u + 5u * 60u, message,
+                     sizeof(message));
+  check(std::strstr(message, "RSSI: -67 dBm\nVers\u00e3o: 2.1.4") != nullptr,
+        "a linha de rede fica imediatamente antes da linha de versao");
+  check(std::strstr(message, "Firmware") == nullptr,
+        "o termo antigo (Firmware) nao aparece mais no /status");
+
+  // Pior caso: quatro periodos com 5 digitos, volume maximo, taxa de 4 digitos,
+  // SSID de 32 caracteres, RSSI -100 e uptime maximo. O espelho em Python mede
+  // 386 dos 448 bytes de TG_MESSAGE_MAX.
+  TelegramStatusData widest = status;
+  widest.volumeL = 41520.0f;
+  widest.level = alerts::Level::CRITICAL;
+  widest.rateLpm = -9999.0f;
+  std::snprintf(widest.wifiSsid, sizeof(widest.wifiSsid), "%s",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+  widest.wifiRssi = -100;
+  char widestMessage[TG_MESSAGE_MAX];
+  buildStatusMessage(widest, "9.9.9", 0xFFFFFFFFu, widestMessage,
+                     sizeof(widestMessage));
+  std::printf("        /status no pior caso: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(widestMessage)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+  check(std::strlen(widestMessage) < TG_MESSAGE_MAX,
+        "/status do pior caso cabe em TG_MESSAGE_MAX");
+
+  TelegramStatusData empty;
+  char emptyMessage[TG_MESSAGE_MAX];
+  buildStatusMessage(empty, "9.9.9", 60u, emptyMessage, sizeof(emptyMessage));
+  check(std::strstr(emptyMessage,
+                    "Rede wi-fi: sem conex\u00e3o\nVers\u00e3o: 9.9.9") != nullptr,
+        "sem conexao e sem leitura: a linha continua antes da versao");
+
+  // Tabela de periodos: rotulo com 8 colunas. "Período" tem 7 caracteres mas 8
+  // bytes em UTF-8 - por isso o literal do cabecalho leva um espaco proprio.
+  char row[40];
+  formatStatusRow("Hoje", true, 36047.0f, 40000.0f, row, sizeof(row));
+  check(std::strcmp(row, "Hoje    | 36.047 | 40.000 |") == 0,
+        "tabela: rotulo com 8 colunas e valores com 7");
+  formatStatusRow("30 dias", true, 1850.0f, 103780.0f, row, sizeof(row));
+  check(std::strcmp(row, "30 dias |  1.850 |103.780 |") == 0,
+        "tabela: '30 dias' alinhado e valor de 6 digitos sem espaco extra");
+
+  TelegramStatusData tableData;
+  tableData.hasToday = true;
+  tableData.todayMinL = 36047.0f;
+  tableData.todayMaxL = 40000.0f;
+  tableData.hasYesterday = true;
+  tableData.yesterdayMinL = 1850.0f;
+  tableData.yesterdayMaxL = 37383.0f;
+  tableData.hasLast7 = true;
+  tableData.last7MinL = 1850.0f;
+  tableData.last7MaxL = 103780.0f;
+  tableData.hasLast30 = true;
+  tableData.last30MinL = 1850.0f;
+  tableData.last30MaxL = 103780.0f;
+  char table[224];
+  formatStatusTable(tableData, table, sizeof(table));
+  check(std::strstr(table,
+                    "<pre>Per\u00edodo |    M\u00edn |    M\u00e1x |\n"
+                    "--------|--------|--------|\n") == table,
+        "tabela: cabecalho e separador com 8+8+8 colunas");
+  check(std::strstr(table, "\n30 dias |  1.850 |103.780 |</pre>") != nullptr,
+        "tabela: ultima linha alinhada");
+  std::printf("        tabela: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(table)), 224u);
+
+  // -------------------------------------------------------------------------
+  //  /w: limites vigentes (titulo em negrito, alinhamento por espacos e o
+  //  volume em digitos-emoji no fim)
+  // -------------------------------------------------------------------------
+  std::printf("\n== /w: limites e estado ==\n");
+
+  char warnings[TG_MESSAGE_MAX];
+  buildWarningsMessage(cfg, alerts::Level::NORMAL, 39998.0f, true, warnings,
+                       sizeof(warnings));
+  check(std::strstr(warnings, "<b>Alertas de n\u00edvel</b>\n") == warnings,
+        "/w comeca com o titulo em negrito");
+  check(std::strstr(warnings, "Refer\u00eancia:  100% = 40.000 L\n") != nullptr,
+        "/w: referencia com dois espacos (100% = 40.000 L)");
+  check(std::strstr(warnings, "Aten\u00e7\u00e3o: \u26a0\ufe0f 60% = 24.000 L\n") != nullptr,
+        "/w: linha de atencao (emoji + percentual + litros)");
+  check(std::strstr(warnings,
+                    "Cr\u00edtico:    \u203c\ufe0f  30% = 12.000 L\n") != nullptr,
+        "/w: linha critica alinhada por espacos");
+  check(std::strstr(warnings, "Margem retorno: 5 pontos %\n") != nullptr,
+        "/w: margem de retorno em pontos percentuais");
+  check(std::strstr(warnings, "Volume atual:  \u2705 <b>NORMAL</b>\n\n") != nullptr,
+        "/w: estado atual seguido da linha em branco");
+  std::printf("        /w: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(warnings)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+  check(std::strlen(warnings) < TG_MESSAGE_MAX, "/w cabe em TG_MESSAGE_MAX");
+
+  char warningsSemLeitura[TG_MESSAGE_MAX];
+  buildWarningsMessage(cfg, alerts::Level::NORMAL, 0.0f, false,
+                       warningsSemLeitura, sizeof(warningsSemLeitura));
+  check(std::strstr(warningsSemLeitura, "Volume atual:  sem leitura") != nullptr &&
+            std::strstr(warningsSemLeitura, "\n\n") == nullptr,
+        "/w sem leitura: linha final unica, sem bloco de digitos");
+
+  char warningsApplied[TG_MESSAGE_MAX];
+  buildWarningsAppliedMessage(cfg, alerts::Level::NORMAL, 39998.0f, true,
+                              warningsApplied, sizeof(warningsApplied));
+  check(std::strstr(warningsApplied, "Limites atualizados.\n") == warningsApplied &&
+            std::strstr(warningsApplied, "Alertas de n\u00edvel") == nullptr,
+        "/w a c m: mesmo bloco de limites, sem o titulo");
+
+  // -------------------------------------------------------------------------
+  //  /h: a lista tem TODOS os comandos, inclusive os irreversiveis
+  // -------------------------------------------------------------------------
+  std::printf("\n== /h: lista de comandos ==\n");
+
+  char help[TG_MESSAGE_MAX];
+  buildHelpMessage(help, sizeof(help));
+  check(std::strstr(help, "\n/reboot - ") != nullptr,
+        "/h: /reboot em linha propria, com descricao");
+  check(std::strstr(help, "\n/ota - ") != nullptr,
+        "/h: /ota em linha propria, com descricao");
+
+  const char *helpCommands[] = {"/help", "/status", "/warnings", "/reboot",
+                                "/ota"};
+  bool helpOk = true;
+  for (const char *command : helpCommands) {
+    if (std::strstr(help, command) == nullptr) {
+      helpOk = false;
+      std::printf("        faltou no /h: %s\n", command);
+    }
+  }
+  check(helpOk, "/h lista os cinco comandos (com /h, /s e /w como abreviacoes)");
+  std::printf("        /h: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(help)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+  check(std::strlen(help) < TG_MESSAGE_MAX, "/h cabe em TG_MESSAGE_MAX");
+
+  // -------------------------------------------------------------------------
+  //  Aviso de boot: tres linhas, sem volume
+  // -------------------------------------------------------------------------
+  std::printf("\n== aviso de boot ==\n");
+
+  char bootNotice[TG_MESSAGE_MAX];
+  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", bootNotice,
+                   sizeof(bootNotice));
+  check(std::strstr(bootNotice, "Reiniciado.\nMotivo: ") == bootNotice,
+        "/boot: Reiniciado. e o motivo nas duas primeiras linhas");
+  check(std::strstr(bootNotice, "\nVersão: 2.2.2") != nullptr,
+        "/boot: versao na terceira linha");
+  check(std::strstr(bootNotice, "Volume") == nullptr,
+        "/boot: sem linha de volume");
+  check(std::strstr(bootNotice, "\n\n") == nullptr,
+        "/boot: sem bloco de digitos");
+  std::printf("        /boot: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(bootNotice)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+
+  char bootNote[TG_MESSAGE_MAX];
+  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", bootNote,
+                   sizeof(bootNote), "OTA: não atualizado (x)");
+  check(std::strstr(bootNote, "\nOTA: não atualizado") != nullptr,
+        "/boot: nota do /ota entra depois da versao");
 
   std::printf("\n== formato do display (showNumberDec + ponto de milhar) ==\n");
   struct Case {

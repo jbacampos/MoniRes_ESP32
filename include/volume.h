@@ -1,67 +1,102 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // ============================================================================
-//  Calibracao e calculo de volume
+//  Calibracao e calculo de volume - curva TENSAO (mV) -> LITROS
 //
-//  Converte contagens do ADC (0..1023) em tensao, altura de coluna d'agua e
-//  volume em litros, preservando as formulas do programa original.
+//  A cadeia anterior (contagem do ADC -> tensao -> mm do sensor -> offset de
+//  50 mm -> ganho de 1,05 -> 41,52 L/mm) foi SUBSTITUIDA. A tensao medida pelo
+//  ESP32 entra diretamente na curva experimental e sai o volume em litros:
 //
-//  As constantes de calibracao ficam AQUI (e nao em volume.cpp) porque sao
-//  constexpr e servem tambem a quem precisa da referencia de maximo em tempo de
-//  compilacao: include/config.h valida o teto do sensor com static_assert e
-//  include/alerts.h converte os percentuais de alerta em litros.
+//      analogReadMilliVolts()  ->  litersFromMilliVolts()  ->  litros
+//
+//  Nao existe mais etapa intermediaria de nivel nem segunda correcao: quem
+//  consome o volume (display, ThingsBoard, fila offline, historico, taxa,
+//  alertas e Telegram) NAO ajusta nada.
+//
+//  RESSALVA SOBRE OS DADOS (obrigatoria ao ler esta tabela): as tensoes de
+//  kCalPoints NAO foram medidas com multimetro durante o ensaio. Elas foram
+//  RECONSTRUIDAS MATEMATICAMENTE invertendo a formula antiga do firmware a
+//  partir dos volumes que ele reportava no ensaio de nivel (simulador de tubo
+//  de PVC, degraus de 100 mm). A curva e' uma reconstrucao coerente com o
+//  ensaio, e nao uma medicao independente de tensao. Ver
+//  docs/CALIBRATION_QDY30A.md.
+//
+//  As constantes vivem AQUI (e nao em volume.cpp) porque sao constexpr e
+//  servem tambem a quem precisa da referencia de 100% em tempo de compilacao:
+//  include/config.h valida o teto com static_assert e include/alerts.h
+//  converte os percentuais de alerta em litros.
 // ============================================================================
 namespace volume {
 
-constexpr float kAdcReferenceV     = 3.3f;    // tensao de referencia do ADC
-constexpr float kAdcMaxCounts      = 1023.0f; // resolucao de 10 bits
-constexpr float kSensorFullScaleV  = 1.1f;    // fundo de escala do QDY30A
-constexpr float kSensorFullScaleMm = 1000.0f; // 1,1 V equivalem a 1000 mm
-constexpr float kLevelOffsetMm     = 50.0f;   // offset de montagem
-constexpr float kLevelCorrection   = 1.05f;   // correcao de linearidade
-constexpr float kLitersPerMm       = 41.52f;  // geometria do reservatorio
+constexpr float kAdcReferenceV = 3.3f;    // tensao de referencia do ADC
+constexpr float kAdcMaxCounts  = 1023.0f; // resolucao de 10 bits
+constexpr float kLitersPerMm   = 41.52f;  // geometria do reservatorio (41,52 L/mm)
 
-struct Measurement {
-  uint16_t adc = 0;        // contagem bruta do ADC
-  float voltageV = 0.0f;   // tensao no pino A0
-  float sensorMm = 0.0f;   // leitura do sensor ("leitura")
-  float levelMm = 0.0f;    // altura corrigida, nunca negativa ("nivel")
-  float liters = 0.0f;     // volume instantaneo
+// ---------------------------------------------------------------------------
+//  Curva de calibracao - fonte UNICA da conversao
+//
+//  Um ponto por degrau do ensaio: tensao equivalente (mV) e volume geometrico
+//  de referencia (nivel real x 41,52 L/mm). Os pontos estao em ordem CRESCENTE
+//  de mV, e a interpolacao depende disso.
+//
+//  O ultimo ponto (1092,52 mV = 41.520 L) e' o teto da CURVA e permanece como
+//  esta: o limite operacional de kMaxOperationalLiters e' aplicado DEPOIS da
+//  interpolacao, sem encurtar a tabela.
+// ---------------------------------------------------------------------------
+struct CalPoint {
+  float mv;      // tensao efetivamente medida pelo ESP32
+  float liters;  // volume geometrico de referencia do ensaio
 };
 
-// Etapas da cadeia de calibracao, expostas para reuso (alerta, teste, simulador).
-constexpr float levelMmFromSensorMm(float sensorMm) {
-  const float level = (sensorMm - kLevelOffsetMm) / kLevelCorrection;
-  return (level < 0.0f) ? 0.0f : level;
+extern const CalPoint kCalPoints[];
+extern const size_t kCalPointCount;
+
+// ---------------------------------------------------------------------------
+//  Limite operacional - UNICO ponto de configuracao do teto
+//
+//  Valor provisorio, a revisar depois de observado o historico real do
+//  reservatorio. Tem duas funcoes inseparaveis:
+//    - limita o volume publicado/apresentado (display, ThingsBoard, fila
+//      offline, historico, taxa, alertas e Telegram);
+//    - e' a referencia de 100% dos percentuais de alerta
+//      (ver alerts::maxReferenceLiters()).
+//  Trocar este valor basta: nenhum outro arquivo o duplica.
+// ---------------------------------------------------------------------------
+constexpr float kMaxOperationalLiters = 40000.0f;
+
+struct Measurement {
+  uint16_t adc = 0;         // contagem bruta do ADC (diagnostico/simulador)
+  float milliVolts = 0.0f;  // tensao da amostra, usada na curva
+  float levelMm = 0.0f;     // nivel geometrico equivalente = litros / 41,52
+  float liters = 0.0f;      // volume operacional (curva + teto)
+};
+
+// Tensao que a aquisicao entrega para uma contagem do ADC (o inverso exato do
+// que src/sensor.cpp faz ao quantizar a amostra).
+constexpr float milliVoltsFromAdc(uint16_t adc) {
+  return static_cast<float>(adc) * (kAdcReferenceV * 1000.0f) / kAdcMaxCounts;
 }
 
-constexpr float litersForLevelMm(float levelMm) { return levelMm * kLitersPerMm; }
+// Curva experimental, SEM o teto operacional: interpolacao linear por trechos
+// entre os pontos do ensaio. Abaixo do primeiro ponto devolve 0 L; acima do
+// ultimo devolve o volume do ultimo ponto, sem extrapolar para uma faixa onde
+// nao existe calibracao.
+float litersForMilliVolts(float milliVolts);
 
-// Leitura do sensor no FUNDO DE ESCALA do ADC: 3,3 V / 1,1 V * 1000 mm = 3000 mm.
-// Acima disso o ADC satura em 1023 e o firmware nao ve mais nada.
-constexpr float maxMeasurableSensorMm() {
-  return kSensorFullScaleMm * (kAdcReferenceV / kSensorFullScaleV);
-}
+// Conversao OPERACIONAL usada pelo firmware: a curva limitada ao teto.
+float litersFromMilliVolts(float milliVolts);
 
-// MAIOR nivel corrigido que o sistema consegue medir: 2 809,5 mm. E a referencia
-// dos percentuais de alerta (100% = esta altura), e nao os 3 m de agua do sensor,
-// que o ADC satura antes de alcancar.
-constexpr float maxMeasurableLevelMm() {
-  return levelMmFromSensorMm(maxMeasurableSensorMm());
-}
+// Inverso da curva (volume -> mV saturado nas extremidades). Usado apenas pelo
+// simulador, para que os cenarios gerem tensoes coerentes com a calibracao.
+float milliVoltsForLiters(float liters);
 
-// Volume correspondente: 116 651,43 L. E o maior volume que o firmware reporta.
-constexpr float maxMeasurableLiters() {
-  return litersForLevelMm(maxMeasurableLevelMm());
-}
+// Cadeia completa de uma amostra: ADC (diagnostico) + tensao -> volume.
+Measurement compute(uint16_t adc, float milliVolts);
 
-// Aplica a cadeia de calibracao completa a uma leitura do ADC.
-Measurement compute(uint16_t adc);
-
-// Inverso de compute() para a etapa de altura: informa a contagem ADC que o
-// sensor produziria para um dado nivel corrigido. Usado apenas pelo simulador.
+// Contagem do ADC que o sensor produziria para um nivel geometrico (simulador).
 float levelMmToAdc(float levelMm);
 
 }  // namespace volume

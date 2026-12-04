@@ -15,9 +15,10 @@
 //  LittleFS. Tudo aqui e testavel no host (tools/host_test).
 //
 //  Eixo de comparacao: o volume em LITROS do firmware (o MESMO valor do display,
-//  do MQTT e do /status). Como a calibracao e linear, comparar em litros equivale
-//  a comparar no nivel - e permite converter o percentual para litros uma unica
-//  vez (ver litersForPct()).
+//  do MQTT e do /status). Os percentuais sao convertidos para litros uma unica
+//  vez (ver litersForPct()), usando como 100% o limite operacional de
+//  volume::kMaxOperationalLiters (40.000 L, provisorio) - e nao mais o teto de
+//  116.651 L da calibracao linear antiga.
 //
 //  Histerese (recuperacao) de um lado so, como especificado:
 //    entrada     -> volume <= limiar
@@ -25,7 +26,7 @@
 // ============================================================================
 namespace alerts {
 
-// Percentual do MAIOR VOLUME MEDIVEL (volume::maxMeasurableLiters(), 116.651 L).
+// Percentual do LIMITE OPERACIONAL (volume::kMaxOperationalLiters(), 40.000 L).
 // 0 em qualquer campo = "nao configurado" (validate() recusa).
 struct Config {
   uint8_t riskPct = 0;
@@ -61,9 +62,10 @@ enum class ConfigError : uint8_t {
 // ---------------------------------------------------------------------------
 //  Limiares em litros
 // ---------------------------------------------------------------------------
-// Referencia dos percentuais: o MAIOR volume medivel (100%). Fonte unica da
-// calibracao em include/volume.h.
-inline float maxReferenceLiters() { return volume::maxMeasurableLiters(); }
+// Referencia dos percentuais: o limite OPERACIONAL (100% = 40.000 L). Fonte
+// unica em include/volume.h; os percentuais configurados pelo usuario ficam
+// como estao - so os litros derivados deles mudam quando o teto mudar.
+inline float maxReferenceLiters() { return volume::kMaxOperationalLiters; }
 
 inline float litersForPct(uint8_t pct) {
   return maxReferenceLiters() * (static_cast<float>(pct) / 100.0f);

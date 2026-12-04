@@ -4,7 +4,7 @@ Este documento liga cada arquivo do projeto original `Monitora_Reserv` (ESP8266)
 
 - Original: `d:\João\OneDrive\Documentos\Arduino\Monitora_Reserv`
 - Novo: `d:\João\OneDrive\Documentos\Arduino\MoniRes_ESP32`
-- Ultima atualizacao: 2026-11-23 (Etapa 1)
+- Ultima atualizacao: 2026-11-23 (Etapa 1); nota de calibracao acrescentada em 2026-12-03 (D13)
 
 ## Copiados sem nenhuma alteracao
 
@@ -26,6 +26,14 @@ Todos os arquivos abaixo foram copiados byte a byte e tiveram o SHA-256 conferid
 | `include/boot_reason.h` | `include/boot_reason.h` | 1 | copia identica (tabela de textos) |
 | `tools/host_test/hosttest.cpp` | `tools/host_test/hosttest.cpp` | 1 | copia identica |
 | `tools/host_test/check_logic.py` | `tools/host_test/check_logic.py` | 1 | copia identica |
+> **Atualizacao posterior (2026-12-03):** a calibracao foi SUBSTITUIDA pela curva
+> tensao (mV) -> litros (D13, `docs/CALIBRATION_QDY30A.md`). Desde entao
+> `include/volume.h`, `src/volume.cpp`, `include/alerts.h` (referencia de 100%),
+> `tools/host_test/hosttest.cpp` e `tools/host_test/check_logic.py` **divergem**
+> do original: a tabela e os hashes SHA-256 acima registram o estado da Etapa 1,
+> nao o estado atual.
+
+
 
 ## Hashes SHA-256 (origem = destino)
 

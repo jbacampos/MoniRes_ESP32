@@ -20,6 +20,11 @@ class WiFiManager {
   bool credentialsPending() const;
   int32_t rssi() const;
 
+  // SSID da rede em uso (constante de credentials.h) ou "" quando nao ha
+  // conexao. Devolve ponteiro estatico: nenhuma alocacao, seguro para o /status
+  // do Telegram, que roda no gate de heap.
+  const char *ssid() const;
+
  private:
   void startConnection(uint32_t nowMs);
   void logConnected(uint32_t nowMs);

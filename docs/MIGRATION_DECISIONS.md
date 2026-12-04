@@ -110,14 +110,245 @@ Os modulos consomem apenas as derivadas `USE_SIMULATOR` e `USE_TEST_ENDPOINTS`, 
 
 Para a bancada, `sensor::lastMilliVolts()` passa a expor o mV bruto da amostra (antes so a contagem de 10 bits era visivel, em passos de ~3,23 mV) e o log de boot registra a calibracao em vigor sempre que a fonte e' o sensor real; o diagnostico periodico imprime `adc_mv=`. Os textos acima so aparecem fora do simulador, portanto o log de `TEST_SIMULATOR` permanece identico ao anterior.
 
+## D13 - Calibracao por tensao (mV) com teto operacional de 40.000 L
+
+**Decisao:** a conversao do sensor passou a ser uma **curva tensao -> litros**
+(`volume::litersFromMilliVolts()`), aplicada imediatamente depois da aquisicao. A
+cadeia antiga (contagem do ADC -> tensao -> mm do sensor -> offset 50 mm -> ganho
+1,05 -> 41,52 L/mm) foi removida do firmware.
+
+```text
+analogReadMilliVolts(GPIO34)  ->  litersFromMilliVolts()  ->  litros
+```
+
+A curva tem 11 pontos (`volume::kCalPoints`), um por degrau do ensaio de nivel de
+100 mm em tubo de PVC, com interpolacao linear entre pontos adjacentes. Abaixo do
+primeiro ponto o volume e' 0 L; acima do ultimo (1092,52 mV = 41.520 L) a curva
+**nao extrapola**.
+
+**Origem dos dados:** o ensaio registrou nivel real x volume **em m3**; as tensoes
+foram reconstruidas pela inversao da formula antiga (deterministica) e conferidas
+pelo operador. Nao houve medicao direta de tensao - a ressalva esta no codigo
+(`include/volume.h`) e em `docs/CALIBRATION_QDY30A.md`, junto com o procedimento
+de conferencia (`adc_mv=` no diagnostico, modo `TEST_SENSOR`).
+
+**Limite operacional:** `volume::kMaxOperationalLiters = 40000.0f`, provisorio,
+definido em um unico ponto. Ele limita o volume publicado/apresentado **e** e' a
+referencia de 100% dos alertas (`alerts::maxReferenceLiters()`), de modo que os
+dois usos nao podem divergir. Os percentuais configurados por `/w` continuam
+persistidos como percentuais (registro `WCFG` inalterado): os litros derivados sao
+recalculados no boot.
+
+**Consequencias:**
+- a referencia de alerta deixou de ser 116.651 L: com 100% = 40.000 L, os limites
+  de fabrica passam a 24.000 L (atencao) e 12.000 L (critico). Antes eram
+  69.991 L e 34.995 L, inalcancaveis para um tanque de ~41.520 L - o nivel ficava
+  preso em RISCO/CRITICO;
+- `volume::levelMmToAdc()` passou a ser o inverso da curva e os cenarios do
+  simulador foram trazidos para 0..1000 mm (faixa calibrada), porque acima disso
+  nao ha calibracao e o volume saturaria no teto;
+- nenhuma constante de calibracao ficou duplicada: `include/volume.h` e' a fonte
+  unica, e `include/config.h` valida o teto com `static_assert`.
+
+## D14 - Linha de rede Wi-Fi no /status do Telegram
+
+**Decisao:** o `/status` (`/s`) passou a mostrar a rede Wi-Fi e o sinal,
+imediatamente ANTES da linha de versao:
+
+```text
+...tabela de minimos e maximos...</pre>
+Rede wi-fi: Bavi_NET_2G RSSI: -67 dBm
+Versão: 2.1.4
+Uptime: 3d 1h 0m
+```
+
+Sem conexao a linha continua existindo, sem RSSI (`Rede wi-fi: sem conexão`), para
+o layout nao mudar entre os dois estados.
+
+**De onde vem:** `WiFiManager::ssid()` (novo) devolve `ACTIVE_WIFI_SSID` de
+`credentials.h` quando ha conexao e `""` quando nao ha; `WiFiManager::rssi()` ja
+existia. `main.cpp` passa os dois no `TelegramContext` e `src/telegram.cpp`
+(`buildStatusData`) copia para o `TelegramStatusData` com `snprintf` limitado. A
+camada de texto (`telegram_text.h`) continua pura: nao conhece `WiFi` e nao aloca
+`String` - importante porque o Telegram roda sob o gate de heap.
+
+**Consequencias nos limites de buffer** (os dois tem de andar juntos):
+- `TG_MESSAGE_MAX` 384 -> **448**. O pior caso do `/status` medido no espelho de
+  host passou a 386 B (385 B depois do termo unico "Versão", D18); com 384 o
+  `snprintf` truncaria o fim da mensagem (uptime).
+- `kFormCapacity` (src/telegram.cpp) 1280 -> **1536**, porque o `urlEncode()`
+  gasta ate 3 B por byte (espaco -> `%20`): 3 x 448 + 42 de prefixo = 1386. Um
+  `static_assert` amarra os dois valores, para que aumentar a mensagem sem o
+  formulario falhe na compilacao em vez de falhar em silencio no envio.
+- Pior caso depois do URL-encoding: 735 de 1536 B (medido no teste de host).
+
+## D15 - Layout do /w (limites de alerta)
+
+**Decisao:** o `/w` passou a usar o layout da referencia aprovada: titulo em
+negrito, referencia de 100% na primeira linha, os dois limites com o emoji do
+nivel, a margem de retorno em pontos percentuais, o estado atual e o volume do
+instante em digitos-emoji depois de uma linha em branco.
+
+```text
+<b>Alertas de nível</b>
+Referência:  100% = 40.000 L
+Atenção: ⚠️ 60% = 24.000 L
+Crítico:    ‼️  30% = 12.000 L
+Margem retorno: 5 pontos %
+Volume atual:  ✅ NORMAL
+
+3️⃣9️⃣.9️⃣9️⃣8️⃣
+```
+
+**Alinhamento por ESPACOS, sem `<pre>`:** o /w nao tem colunas (nao e' a tabela
+de minimos e maximos do /status), e a fonte proporcional preserva os espacos e a
+linha em branco digitados. O bloco final usa o MESMO `formatLitersKeycap()` do
+aviso de boot.
+
+**Sem leitura:** a ultima linha fica `Volume atual:  sem leitura` e nao abre o
+bloco de digitos (nao ha numero para converter).
+
+**Reuso:** `/w lr lc hist` (limites aceitos) continua usando o MESMO bloco
+(`buildWarningsLimits()`), apenas com `Limites atualizados.` no lugar do titulo -
+fonte unica do formato. `alertLevelName()` deixou de ser usado pelo /w (o layout
+usa o emblema), mas permanece como o nome em texto puro do nivel.
+
+**Tamanho:** 221 bytes no caso de referencia e 229 no pior caso, dentro de
+`TG_MESSAGE_MAX` (448). O layout e' conferido caractere a caractere no espelho de
+host (`tools/host_test/check_logic.py`).
+
+## D16 - /reboot e /ota na lista do /h
+
+**Decisao:** o `/h` passou a listar os dois comandos irreversiveis, no mesmo
+padrao sucinto das demais linhas (uma linha por comando, sem abreviacao porque
+nao existe):
+
+```text
+Comandos disponíveis:
+/help ou /h - lista de comandos disponíveis
+/status ou /s - situação atual do reservatório
+/reboot - reinicia o dispositivo
+/ota - verifica e instala nova versão (se disponível)
+/warnings ou /w - limites e alertas de nível
+  /w [a] [c] [m] - aplica limites percentuais de atenção, crítico e margem de retorno
+    [a] = atenção (1 a 100)
+    [c] = crítico (1 a 100)
+    [m] = margem de retorno (1 a 100)
+    ex.: /w 30 20 5
+```
+
+Um comando que nao aparece no `/h` nao existe para o operador: por isso os dois
+entram na lista, e os textos dizem o efeito real (`/ota` so reinicia quando ha
+versao a instalar; sem versao nova o dispositivo continua em operacao).
+
+**Consequencia no limite de mensagem:** o `/h` completo passou a ser a MAIOR
+mensagem do firmware (~458 B), acima dos 448 B anteriores, entao
+`TG_MESSAGE_MAX` 448 -> **480**. O `kFormCapacity` de `src/telegram.cpp` (1536)
+continua satisfazendo o `static_assert` de 3 x o limite + prefixo
+(3 x 480 + 64 = 1504), sem precisar crescer.
+
+**Teste:** `tools/host_test/check_logic.py` le os literais do `/h` e os tokens
+aceitos em `parseTgCommand()` do proprio header e falha se algum comando ficar
+fora da lista, se `/reboot` ou `/ota` perderem a linha com descricao ou se a
+mensagem passar do limite (459 de 480 bytes; 823 de 1536 depois do
+URL-encoding). Os testes comparam estrutura, nao a redacao de cada descricao.
+
+## D17 - Aviso de boot sem o volume atual
+
+**Decisao:** o aviso enviado depois de cada reboot passou a ter apenas tres
+linhas (mais a nota opcional do `/ota`):
+
+```text
+Reiniciado.
+Motivo: Reinício (/reboot)
+Versão: 2.2.2
+```
+
+**Motivo:** o aviso sai na primeira consulta (`TELEGRAM_FIRST_POLL_DELAY_MS`,
+1 s apos o boot), quando a media movel tem poucas amostras da fase de
+energizacao. O numero que aparecia ali nao era o volume do tanque: podia sair
+instavel e, com o tanque no topo, cair no teto operacional de 40.000 L por um
+viés de fracao de mV (observado em campo: o aviso mostrou 40.000 L e o `/status`,
+um minuto depois, 39.981 L - 19 L = 0,46 mm de nivel, menos que um LSB do ADC).
+Atrasar o aviso em 12 s ou publicar um numero provisorio seriam piores do que
+omitir a informacao.
+
+**Consequencias:**
+- `buildBootMessage()` perdeu os parametros `level`/`hasVolume`/`volumeL` e
+  `sendBootNotice()` deixou de receber o `TelegramContext`: nao ha mais como o
+  volume voltar por engano a essa mensagem;
+- o volume de AGORA continua no `/status` (janela do filtro cheia) e as mensagens
+  de alerta continuam trazendo o volume do instante da transicao;
+- o aviso ficou ~44 B menor (nao afeta nenhum limite).
+
+**Teste:** `check_logic.py` le o formato do `buildBootMessage()` no header e falha
+se a linha de volume ou o bloco de digitos voltarem; `hosttest.cpp` confere as
+tres linhas e a nota opcional do `/ota`.
+
+## D18 - Termo unico para a versao: "Versão"
+
+**Decisao:** as mensagens do Telegram passaram a usar **"Versão"** como unico
+rotulo da versao instalada. O aviso de boot ja usava `Versão: 2.2.2`; o
+`/status`, que usava `Firmware: 2.2.2`, foi alinhado:
+
+```text
+...tabela de minimos e maximos...</pre>
+Rede wi-fi: Bavi_NET_2G RSSI: -67 dBm
+Versão: 2.2.2
+Uptime: 0m
+```
+
+**Consequencias:**
+- `/status` no pior caso: 386 -> **391 B** de `TG_MESSAGE_MAX` (751 de 1536 B
+  depois do URL-encoding), ja com a coluna de periodo alargada do D19;
+- `FIRMWARE_VERSION` (`include/config.h`) continua sendo o nome INTERNO da
+  constante - mudou apenas o texto mostrado;
+- com o `/h` dizendo "/ota - verifica e instala nova versão", a palavra
+  "firmware" nao aparece mais em NENHUMA mensagem do Telegram (so em
+  comentarios do codigo).
+
+**Teste:** `check_logic.py` e `hosttest.cpp` passaram a exigir `Versão:` no
+`/status` **e** a ausencia de `Firmware` na mensagem, para o termo antigo nao
+voltar.
+
+## D19 - Coluna de periodo do /status com 8 colunas
+
+**Decisao:** a primeira coluna da tabela de minimos e maximos foi alargada de 7
+para 8 colunas, para "30 dias" respirar:
+
+```text
+Período |    Mín |    Máx |
+--------|--------|--------|
+Hoje    | 36.047 | 40.000 |
+Ontem   |  1.850 | 37.383 |
+7 dias  |  1.850 |103.780 |
+30 dias |  1.850 |103.780 |
+```
+
+**Detalhe do UTF-8:** `%-8s` preenche por BYTES, e "Período" tem 7 caracteres
+mas 8 bytes. Sem cuidado, o cabecalho sairia uma casa menor que as linhas; por
+isso o rotulo do cabecalho e' o literal `"Período "` (com o espaco junto) e o
+separador passou a `--------|`. As colunas de valor continuam com 7 (o maior
+volume agrupado cabe exatamente: `103.780`).
+
+**Custo:** +6 B no `/status` (1 por linha, 1 no cabecalho e 1 no separador):
+385 -> **391 B** de 480. A tabela inteira (com as tags `<pre>`) fica em **181 de
+224 B** do buffer do bloco.
+
+**Teste:** `check_logic.py` compara a tabela caractere a caractere e
+`hosttest.cpp` confere as linhas de 8 colunas, o cabecalho e o separador.
+
 ## Pendencias de medicao (nao decididas por suposicao)
 
-1. Atenuacao definitiva do ADC e curva de calibracao em bancada (D2).
+1. Atenuacao definitiva do ADC (D2). Curva de calibracao por mV: **implementada**
+   (D13) com tensoes reconstruidas; falta apenas a conferencia direta com
+   multimetro ou pela media de `adc_mv=` no modo `TEST_SENSOR`.
 2. Pisos de heap do Telegram, pico de sessao e recuperacao, medidos no ESP32 (D5).
 3. Bloqueio efetivo do `loop()` no MQTT e no Telegram e efeito na aquisicao de 250 ms (D6).
 4. Stack high-water do `loopTask` e decisao sobre WDT explicito (D9).
 5. Confirmacao de que `ftruncate()` funciona no VFS do LittleFS instalado (D4).
 6. Tabela de particoes customizada somente se OTA for requisito futuro (D3).
+7. Revisao do teto operacional de 40.000 L com o historico real do reservatorio (D13).
 
 ## Criterio de conclusao da Etapa 1
 
