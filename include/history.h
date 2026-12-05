@@ -76,6 +76,19 @@ class History {
   bool hasPendingDay() const { return m_pending; }
   uint32_t currentDayIndex() const { return m_dayStarted ? m_acc.dayIndex : 0; }
 
+  // APAGA o historico: remove a tabela A/B (30 dias fechados) e o snapshot A/B
+  // (dia corrente) e zera o estado em RAM, sem reiniciar o aparelho.
+  //
+  // Depois do reset o `/status` mostra "-" nas quatro linhas ate a primeira
+  // amostra valida, que comeca um dia novo; o primeiro snapshot (ate 5 min)
+  // recria o arquivo. Nada mais e' tocado: a fila offline, os limites
+  // configurados e os alertas continuam como estavam (D25).
+  //
+  // `daysErased` recebe quantos dias fechados existiam antes de apagar (0 quando
+  // nao havia tabela). Devolve false quando o LittleFS nao esta montado - nesse
+  // caso NADA e' apagado (e `daysErased` fica 0).
+  bool reset(uint16_t &daysErased);
+
   // Consultas (usadas pelo futuro /status). `nowEpochSeconds` permite que o dia
   // corrente seja comparado com o tempo ja decorrido, e nao com 24 h.
   bool dayReport(uint32_t dayIndex, uint32_t nowEpochSeconds,

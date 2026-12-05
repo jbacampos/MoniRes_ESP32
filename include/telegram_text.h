@@ -63,15 +63,16 @@ enum class TgCommand : uint8_t {
   Reboot = 4,
   Ota = 5,
   OtaForce = 6,
+  Reset = 7,
 };
 
 // Tamanho maximo de uma mensagem enviada (texto puro, antes do URL-encoding).
-// 512 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
-// comandos (~458 B, medido no teste de host) e o /status no pior caso
-// (~483 B, ja com a linha de reinicios do D21). Como o urlEncode() expande cada
-// byte nao seguro em 3 (espaco -> %20), o formulario em src/telegram.cpp
+// 640 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
+// comandos (~570 B, medido no teste de host) e o /status no pior caso (~495 B,
+// ja com a linha de reinicios do D21/D24). Como o urlEncode() expande cada byte
+// nao seguro em 3 (espaco -> %20), o formulario em src/telegram.cpp
 // (kFormCapacity) e' dimensionado para 3 x este valor + o prefixo do chat_id.
-constexpr size_t TG_MESSAGE_MAX = 512;
+constexpr size_t TG_MESSAGE_MAX = 640;
 
 // ---------------------------------------------------------------------------
 //  Comandos
@@ -173,7 +174,38 @@ inline TgCommand parseTgCommand(const char *text, char *out, size_t outSize) {
     }
     return TgCommand::None;
   }
+  // /reset: sem abreviacao. Os argumentos (vazio, "all", "ok") sao
+  // interpretados por parseResetArgs(); um argumento desconhecido ainda vira
+  // Reset, para o operador receber o USO em vez de silencio.
+  if (tgMatchCommand(out, "/reset")) {
+    return TgCommand::Reset;
+  }
   return TgCommand::None;
+}
+
+// ---------------------------------------------------------------------------
+//  Argumentos do /reset (dois passos)
+// ---------------------------------------------------------------------------
+enum class ResetParse : uint8_t {
+  HIST = 0,    // "/reset"      -> arma o reset do historico
+  ALL = 1,     // "/reset all"  -> arma o reset de fabrica (historico + alertas)
+  CONFIRM = 2, // "/reset ok"   -> confirma o que estiver armado
+  INVALID = 3, // qualquer outro argumento: nada e' armado nem apagado
+};
+
+// O texto ja chega normalizado (minusculas) de parseTgCommand, portanto "OK" e
+// "OK ALL" caem aqui como "ok"/"all". Funcao pura: coberta pelos testes de host.
+inline ResetParse parseResetArgs(const char *args) {
+  if (args == nullptr || args[0] == '\0') {
+    return ResetParse::HIST;
+  }
+  if (strcmp(args, "ok") == 0) {
+    return ResetParse::CONFIRM;
+  }
+  if (strcmp(args, "all") == 0) {
+    return ResetParse::ALL;
+  }
+  return ResetParse::INVALID;
 }
 
 // ---------------------------------------------------------------------------
@@ -633,6 +665,8 @@ inline void buildHelpMessage(char *out, size_t outSize) {
                    "/reboot - reinicia o dispositivo\n"
                    "/ota - instala a versão publicada, se mais nova\n"
                    "  /ota force - instala mesmo igual ou anterior\n"
+                   "  /reset - apaga mínimos e máximos (confirme com /reset ok)\n"
+                   "  /reset all - apaga também o estado dos alertas\n"
                    "/warnings ou /w - limites e alertas de nível\n"
                    "  /w [a] [c] [m] - aplica limites percentuais de atenção, crítico e margem de retorno\n"
                    "    [a] = atenção (1 a 100)\n"
@@ -736,6 +770,85 @@ inline void buildOtaAbortMessage(char *out, size_t outSize) {
   snprintf(out, outSize,
            TG_TEXT("Solicitação OTA cancelada: não foi possível registrar o "
                    "pedido. O dispositivo continua em operação."));
+}
+
+// ---------------------------------------------------------------------------
+//  /reset (dois passos)
+// ---------------------------------------------------------------------------
+// /reset arma, /reset ok confirma. Dois escopos:
+//   /reset      -> historico de minimos e maximos (tabela dos 30 dias + snapshot
+//                  do dia corrente);
+//   /reset all  -> historico + ESTADO dos alertas (volta a NORMAL).
+// Os LIMITES configurados e a fila de publicacoes offline sao PRESERVADOS nos
+// dois casos: o reset nao devolve 60/30/5 nem joga fora medicao que ainda nao foi
+// publicada (D25).
+//
+// O pedido armado vive em RAM e expira em TELEGRAM_RESET_CONFIRM_MS: as
+// mensagens dizem o prazo para o operador nao ficar no escuro.
+// O prazo (TELEGRAM_RESET_CONFIRM_MS, em config.h) aparece no texto como "2
+// min": este modulo e' puro (sem Arduino) e nao pode incluir config.h, entao o
+// vinculo entre os dois e' garantido por static_assert la' (o texto e' a unica
+// fonte da verdade visivel ao operador).
+inline void buildResetAskMessage(bool all, char *out, size_t outSize) {
+  if (!all) {
+    snprintf(out, outSize,
+             TG_TEXT("Confirmar o reset do histórico?\n"
+                     "Serão apagados os mínimos e máximos de hoje, ontem, 7 e 30 "
+                     "dias.\n"
+                     "Responda /reset ok em até 2 min para confirmar."));
+    return;
+  }
+  snprintf(out, outSize,
+           TG_TEXT("Confirmar o reset de fábrica?\n"
+                   "Serão apagados o histórico (mínimos e máximos) e o estado "
+                   "dos alertas, que volta a NORMAL.\n"
+                   "Os limites configurados e a fila de publicações são "
+                   "mantidos.\n"
+                   "Responda /reset ok em até 2 min para confirmar."));
+}
+
+// Reset executado. `days` = dias de historico que existiam antes de apagar.
+inline void buildResetDoneMessage(bool all, uint16_t days, char *out,
+                                 size_t outSize) {
+  if (!all) {
+    snprintf(out, outSize,
+             TG_TEXT("Histórico apagado (%u dias).\n"
+                     "Mínimos e máximos voltam a ser medidos a partir de "
+                     "agora."),
+             static_cast<unsigned>(days));
+    return;
+  }
+  snprintf(out, outSize,
+           TG_TEXT("Reset de fábrica concluído (%u dias de histórico).\n"
+                   "Alertas voltaram a NORMAL; mínimos e máximos recomeçam "
+                   "agora."),
+           static_cast<unsigned>(days));
+}
+
+// /reset ok sem pedido armado (ou depois do prazo): nada foi apagado.
+inline void buildResetExpiredMessage(char *out, size_t outSize) {
+  snprintf(out, outSize,
+           TG_TEXT("Nenhum reset aguardando confirmação.\n"
+                   "Envie /reset (histórico) ou /reset all (histórico + "
+                   "alertas) e depois /reset ok."));
+}
+
+// Argumento desconhecido em /reset.
+inline void buildResetUsageMessage(char *out, size_t outSize) {
+  snprintf(out, outSize,
+           TG_TEXT("Uso: /reset (histórico) ou /reset all (histórico + "
+                   "alertas).\n"
+                   "A confirmação é feita com /reset ok."));
+}
+
+// Falha no reset. `reason` e' um literal do proprio chamador (nunca conteudo de
+// mensagem), entao "%s" e' o unico formato aplicado a ele.
+inline void buildResetFailedMessage(const char *reason, char *out,
+                                   size_t outSize) {
+  snprintf(out, outSize,
+           TG_TEXT("Falha ao apagar o histórico: %s.\n"
+                   "O aparelho continua operando normalmente."),
+           reason);
 }
 
 // ---------------------------------------------------------------------------

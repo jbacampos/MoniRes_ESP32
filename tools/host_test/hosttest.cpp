@@ -631,6 +631,84 @@ int main() {
         "/ota force: recusa por rascunho/pre-lancamento tem texto proprio");
 
   // -------------------------------------------------------------------------
+  //  /reset: dois passos, dois escopos
+  // -------------------------------------------------------------------------
+  std::printf("\n== /reset ==\n");
+
+  check(parseTgCommand("/reset", normalized, sizeof(normalized)) ==
+            TgCommand::Reset,
+        "parser: /reset e' aceito");
+  check(parseTgCommand("/reset all", normalized, sizeof(normalized)) ==
+                TgCommand::Reset &&
+            std::strcmp(tgArgsOf(normalized), "all") == 0,
+        "parser: /reset all chega como comando Reset com argumento \"all\"");
+  check(parseTgCommand("/reset ok", normalized, sizeof(normalized)) ==
+                TgCommand::Reset &&
+            std::strcmp(tgArgsOf(normalized), "ok") == 0,
+        "parser: /reset ok chega como comando Reset com argumento \"ok\"");
+  check(parseTgCommand("/RESET OK", normalized, sizeof(normalized)) ==
+                TgCommand::Reset &&
+            std::strcmp(tgArgsOf(normalized), "ok") == 0,
+        "parser: /RESET OK (maiusculas) tambem e' aceito");
+
+  check(parseResetArgs("") == ResetParse::HIST &&
+            parseResetArgs("all") == ResetParse::ALL &&
+            parseResetArgs("ok") == ResetParse::CONFIRM,
+        "argumentos: vazio = historico, all = fabrica, ok = confirma");
+  check(parseResetArgs("tudo") == ResetParse::INVALID &&
+            parseResetArgs("all ok") == ResetParse::INVALID &&
+            parseResetArgs("okay") == ResetParse::INVALID,
+        "argumentos desconhecidos nao armam nem confirmam nada");
+
+  char resetMessage[TG_MESSAGE_MAX];
+  buildResetAskMessage(false, resetMessage, sizeof(resetMessage));
+  check(std::strstr(resetMessage, "Confirmar o reset do hist\u00f3rico?") ==
+                resetMessage &&
+            std::strstr(resetMessage, "/reset ok em at\u00e9 2 min") != nullptr &&
+            std::strstr(resetMessage, "7 e 30 dias") != nullptr,
+        "/reset: pedido de confirmacao (historico) com prazo de 2 min");
+  buildResetAskMessage(true, resetMessage, sizeof(resetMessage));
+  check(std::strstr(resetMessage, "reset de f\u00e1brica") != nullptr &&
+            std::strstr(resetMessage, "volta a NORMAL") != nullptr &&
+            std::strstr(resetMessage, "limites configurados") != nullptr,
+        "/reset all: confirma que limites e fila sao mantidos");
+
+  buildResetDoneMessage(false, 12, resetMessage, sizeof(resetMessage));
+  check(std::strstr(resetMessage, "Hist\u00f3rico apagado (12 dias)") ==
+                resetMessage,
+        "/reset: resposta informa quantos dias foram apagados");
+  buildResetDoneMessage(true, 0, resetMessage, sizeof(resetMessage));
+  check(std::strstr(resetMessage, "Reset de f\u00e1brica conclu\u00eddo") ==
+                resetMessage &&
+            std::strstr(resetMessage, "Alertas voltaram a NORMAL") != nullptr,
+        "/reset all: resposta propria, citando os alertas");
+
+  buildResetExpiredMessage(resetMessage, sizeof(resetMessage));
+  check(std::strstr(resetMessage,
+                    "Nenhum reset aguardando confirma\u00e7\u00e3o") ==
+                resetMessage &&
+            std::strstr(resetMessage, "/reset ok") != nullptr,
+        "/reset ok sem pedido: nada e' apagado e o uso e' explicado");
+  buildResetUsageMessage(resetMessage, sizeof(resetMessage));
+  check(std::strstr(resetMessage, "Uso: /reset") == resetMessage,
+        "/reset com argumento invalido: mensagem de uso");
+  buildResetFailedMessage("LittleFS indispon\u00edvel", resetMessage,
+                          sizeof(resetMessage));
+  check(std::strstr(resetMessage, "Falha ao apagar o hist\u00f3rico: ") ==
+                resetMessage &&
+            std::strstr(resetMessage, "LittleFS indispon\u00edvel") != nullptr,
+        "/reset com LittleFS fora: falha explicita, sem reboot");
+  std::printf("        /reset: %u de %u bytes (pedido de fabrica)\n",
+              static_cast<unsigned>(std::strlen(resetMessage)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+  check(std::strlen(resetMessage) < TG_MESSAGE_MAX,
+        "/reset cabe em TG_MESSAGE_MAX");
+
+  check(std::strstr(help, "\n  /reset - ") != nullptr &&
+            std::strstr(help, "\n  /reset all - ") != nullptr,
+        "/h documenta /reset e /reset all");
+
+  // -------------------------------------------------------------------------
   //  Aviso de boot: tres linhas, sem volume
   // -------------------------------------------------------------------------
   std::printf("\n== aviso de boot ==\n");

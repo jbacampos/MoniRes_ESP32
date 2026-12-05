@@ -1151,9 +1151,9 @@ def main():
     print('\n== /h: lista de comandos ==')
     ajuda = help_text_from_header()
     tokens = parser_command_tokens()
-    check(tokens == ['/h', '/help', '/ota', '/reboot', '/s', '/status', '/w',
-                     '/warnings'],
-          'parser aceita 8 tokens (%s)' % ', '.join(tokens))
+    check(tokens == ['/h', '/help', '/ota', '/reboot', '/reset', '/s',
+                     '/status', '/w', '/warnings'],
+          'parser aceita 9 tokens (%s)' % ', '.join(tokens))
 
     faltando = [token for token in tokens
                 if re.search(r'(?:^|[\s(])' + re.escape(token) + r'(?:[\s,)]|$)',
@@ -1168,6 +1168,25 @@ def main():
           '/h: /ota em linha propria, com descricao')
     check(any(linha.startswith('  /ota force - ') for linha in linhas),
           '/h: /ota force documentado como sub-linha')
+    check(any(linha.startswith('  /reset - ') for linha in linhas) and
+          any(linha.startswith('  /reset all - ') for linha in linhas),
+          '/h: /reset e /reset all documentados')
+
+    # /reset (dois passos): os literais ficam no header e o espelho confere que o
+    # prazo mostrado ao operador e' o mesmo do config.h, nao um numero solto.
+    reset_src = header_slice('inline void buildResetAskMessage', 1400)
+    check(reset_src.count(
+              'Responda /reset ok em até 2 min para confirmar.') == 2,
+          '/reset: o prazo da confirmacao e o mesmo nos dois escopos')
+    check('buildResetDoneMessage' in read_header('telegram_text.h') and
+          'buildResetExpiredMessage' in read_header('telegram_text.h') and
+          'buildResetUsageMessage' in read_header('telegram_text.h') and
+          'buildResetFailedMessage' in read_header('telegram_text.h'),
+          '/reset: pedido, conclusao, expirado, uso e falha tem mensagem propria')
+    confirmacao = int(read_const('TELEGRAM_RESET_CONFIRM_MS',
+                                 read_header('config.h')))
+    check(confirmacao == 120000,
+          'confirmacao do /reset vale 2 min (%d ms)' % confirmacao)
 
     tamanho = len(ajuda.encode('utf-8'))
     print('        /h: %d bytes de %d' % (tamanho, TG_MESSAGE_MAX))

@@ -68,8 +68,9 @@ struct TelegramContext {
   uint32_t bootCount = 0;
   const LastRun *previousRun = nullptr;
 
-  // Fonte unica dos agregados usados pelo /status.
-  const History *history = nullptr;
+  // Fonte unica dos agregados usados pelo /status. Nao-const de proposito: o
+  // /reset apaga o historico (History::reset).
+  History *history = nullptr;
 
   // Estado e fila de alertas. Nao-const de proposito: o Telegram confirma o
   // alerta somente depois de sendMessage() concluir com sucesso.
@@ -123,6 +124,11 @@ class Telegram {
   // nao conta como falha do comando.
   void sendOtaInfo(int64_t chatId, const char *text, const char *label);
 
+  // /reset em dois passos: esta funcao interpreta os argumentos, arma/confirma o
+  // pedido e preenche g_message (o envio fica com o caminho comum de
+  // answerCommand, porque o /reset nunca reinicia). Ver D25.
+  void answerReset(const TelegramContext &context);
+
   // Offset do getUpdates que sobrevive ao reboot (arquivos A/B, 24 B, CRC32).
   bool loadUpdateOffset();
   bool persistUpdateOffset(int64_t nextOffset);
@@ -159,6 +165,11 @@ class Telegram {
 
   // Motivo do boot, classificado uma vez durante begin().
   uint8_t m_bootReason = 0;
+
+  // /reset em dois passos: escopo armado (0 = nada) e instante do pedido. Vive
+  // so' em RAM: um reboot desarma, e TELEGRAM_RESET_CONFIRM_MS expira o pedido.
+  uint8_t m_resetPending = 0;
+  uint32_t m_resetAskMs = 0;
 
   // Codigo CRU do registro de reset do RTC (por CPU), lido uma vez em begin().
   // Vai no bloco de diagnostico do aviso de boot e na linha do /status: separa

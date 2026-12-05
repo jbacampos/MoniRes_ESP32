@@ -280,6 +280,32 @@ alerts::ConfigError AlertMonitor::applyConfig(const alerts::Config &cfg,
   return alerts::ConfigError::OK;
 }
 
+// Reset do ESTADO (/reset all, D25): nivel volta a NORMAL e os pendentes sao
+// descartados. A configuracao fica como esta.
+//
+// `m_rebaselined = true` desliga o rebaseline pos-reboot: sem isso o update()
+// seguinte poderia "corrigir" silenciosamente o NORMAL que acabamos de gravar.
+// Com ele desligado, o step() normal roda a partir de NORMAL e, se o tanque
+// estiver mesmo em atencao/critico, EMITE o alerta - o estado converge para a
+// realidade e o operador fica sabendo.
+bool AlertMonitor::resetLevel() {
+  const alerts::Level previous = m_state.level;
+  m_state.level = alerts::Level::NORMAL;
+  m_state.pendingCount = 0;
+  for (uint8_t i = 0; i < alerts::MAX_PENDING; ++i) {
+    m_state.pendingEvent[i] = alerts::Event::NONE;
+    m_state.pendingVolumeL[i] = 0.0f;
+  }
+  m_rebaselined = true;
+
+  store();
+
+  Serial.printf(PSTR("[%7.2f s] Alertas: estado %s -> NORMAL (/reset all)%s\n"),
+                static_cast<double>(millis()) / 1000.0, levelName(previous),
+                m_persisted ? PSTR("") : PSTR(" [nao persistido]"));
+  return m_persisted;
+}
+
 bool AlertMonitor::peekPending(float rateLpm, bool hasRate, char *out,
                                size_t cap) const {
   if (out == nullptr || cap == 0 || m_state.pendingCount == 0) {

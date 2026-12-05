@@ -208,6 +208,71 @@ void History::begin(uint32_t nowMs) {
   }
 }
 
+// ---------------------------------------------------------------------------
+//  Reset do historico (/reset, D25)
+//
+//  Remove os QUATRO arquivos (tabela A/B e snapshot A/B) e zera o estado em RAM.
+//  Nao reinicia o aparelho: a proxima amostra valida comeca um dia novo e o
+//  primeiro snapshot recria o arquivo. A fila offline, os limites de alerta e o
+//  estado dos alertas ficam intactos - isso e' papel do /reset all, e apenas
+//  para os alertas.
+// ---------------------------------------------------------------------------
+bool History::reset(uint16_t &daysErased) {
+  daysErased = 0;
+
+  // Sem LittleFS montado este modulo nem ficou ready: recusar e' mais honesto do
+  // que fingir um reset que nao apagou nada.
+  if (!m_ready) {
+    Serial.println(
+        "Historico: /reset recusado (LittleFS indisponivel); nada foi apagado.");
+    return false;
+  }
+
+  // Quantos dias fechados existiam antes do reset (numero mostrado ao operador).
+  if (m_haveTable) {
+    TableScan scan;
+    scanTable(m_activeTable, scan);
+    daysErased = scan.valid;
+  }
+
+  bool removed = true;
+  for (uint8_t i = 0; i < 2; ++i) {
+    if (LittleFS.exists(TABLE_PATHS[i]) && !LittleFS.remove(TABLE_PATHS[i])) {
+      removed = false;
+    }
+    if (LittleFS.exists(SNAPSHOT_PATHS[i]) &&
+        !LittleFS.remove(SNAPSHOT_PATHS[i])) {
+      removed = false;
+    }
+  }
+
+  // O estado em RAM e' zerado mesmo quando um remove() falhou: o aparelho passa a
+  // mostrar "-" imediatamente e nao regrava os valores antigos. Se algum arquivo
+  // sobrou, o boot seguinte o descarta na leitura (a geracao voltou a zero) e o
+  // operador recebe false para saber que houve falha.
+  m_acc = history_record::Record();
+  m_pendingRec = history_record::Record();
+  m_snap = history_record::Record();
+  m_haveTable = false;
+  m_haveSnapshot = false;
+  m_dayStarted = false;
+  m_pending = false;
+  m_degraded = false;
+  m_lastSnapN = 0;
+  m_tableGen = 0;
+  m_snapGen = 0;
+  m_activeTable = 0;
+  m_activeSnap = 0;
+
+  // Os cronometros de millis() NAO sao zerados: o proximo snapshot continua no
+  // ritmo normal (ate 5 min), quando o dia novo ja tem amostras para gravar.
+
+  Serial.printf("Historico: reset %s (%u dias apagados)\n",
+                removed ? "concluido" : "com falha de remocao",
+                static_cast<unsigned>(daysErased));
+  return removed;
+}
+
 bool History::loadSnapshot() {
   m_haveSnapshot = false;
   bool found = false;

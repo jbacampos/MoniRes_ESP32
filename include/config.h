@@ -49,7 +49,7 @@ enum class OperationMode : uint8_t {
 };
 
 // A chave. Alterar SOMENTE esta linha muda o modo do firmware inteiro.
-constexpr OperationMode OPERATION_MODE = OperationMode::TEST_SENSOR;
+constexpr OperationMode OPERATION_MODE = OperationMode::PRODUCTION;
 
 // Derivadas do modo: sao elas (e nao OPERATION_MODE) que os modulos consultam.
 constexpr bool USE_SIMULATOR =
@@ -90,7 +90,8 @@ static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
 // constexpr char FIRMWARE_VERSION[] = "2.2.4"; // Unifica mensagens, usando sempre "versão" e não "firmware"
 // constexpr char FIRMWARE_VERSION[] = "2.2.5"; // Melhora mensagens de boot
 // constexpr char FIRMWARE_VERSION[] = "2.2.6"; // acerta o debug no boot
-constexpr char FIRMWARE_VERSION[] = "2.3.0"; // /ota force
+// constexpr char FIRMWARE_VERSION[] = "2.3.0"; // /ota force
+constexpr char FIRMWARE_VERSION[] = "2.4.0"; // /reset em dois passos, com confirmacao de 2 min
 
 // ---------------------------------------------------------------------------
 //  Hardware (ESP32 DevKit V1 30 pinos / WROOM-32)
@@ -355,6 +356,27 @@ static_assert(BOOT_RECORD_CHECKPOINT_MS >= 60000UL,
               "checkpoint mais frequente que 1 min desgasta a NVS sem ganho");
 static_assert(BOOT_RECORD_CHECKPOINT_MS <= 1800000UL,
               "checkpoint mais raro que 30 min perde resolucao do uptime anterior");
+
+// ---------------------------------------------------------------------------
+//  /reset em dois passos (Telegram)
+//
+//  O /reset apenas ARMA o pedido; quem apaga e' o /reset ok. O pedido armado
+//  vive em RAM (nao persiste no reboot) e expira neste intervalo, para um
+//  /reset seguido de silencio nao apagar nada horas depois.
+// ---------------------------------------------------------------------------
+constexpr uint32_t TELEGRAM_RESET_CONFIRM_MS = 120000UL;  // 2 min
+
+static_assert(TELEGRAM_RESET_CONFIRM_MS >= 30000UL,
+              "confirmacao curta demais para o operador reagir");
+static_assert(TELEGRAM_RESET_CONFIRM_MS <= 600000UL,
+              "pedido de reset armado por tempo demais");
+static_assert(TELEGRAM_RESET_CONFIRM_MS % 60000UL == 0,
+              "a mensagem mostra a validade em minutos inteiros");
+// O texto de buildResetAskMessage (include/telegram_text.h) diz "em até 2 min".
+// Aquele header e' puro (sem Arduino) e nao pode ver esta constante, entao o
+// vinculo fica aqui: mudar o prazo exige mudar o texto junto.
+static_assert(TELEGRAM_RESET_CONFIRM_MS / 60000UL == 2,
+              "o texto do /reset diz '2 min'; ajuste buildResetAskMessage");
 
 
 // Politica de publicacao:

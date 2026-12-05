@@ -35,10 +35,10 @@ char g_body[TELEGRAM_BODY_MAX];
 // Formulario do sendMessage: prefixo ("chat_id=...&parse_mode=HTML&text=", ~42 B
 // com um chat_id de 12 digitos) + texto URL-encoded. O urlEncode() gasta ate 3 B
 // por byte do texto, entao a capacidade cobre 3 x TG_MESSAGE_MAX + prefixo
-// (3 x 512 + 42 = 1578) com folga. Aumentar TG_MESSAGE_MAX exige rever este
+// (3 x 640 + 42 = 1962) com folga. Aumentar TG_MESSAGE_MAX exige rever este
 // valor; sem isso, uma mensagem grande deixaria de ser enviada (urlEncode
 // devolve 0 e sendMessage falha).
-constexpr size_t kFormCapacity = 1664;
+constexpr size_t kFormCapacity = 2048;
 char g_form[kFormCapacity];
 
 // Invariante do par acima: se TG_MESSAGE_MAX crescer (ver include/telegram_text.h)
@@ -615,6 +615,7 @@ const char *commandName(TgCommand command) {
     case TgCommand::Reboot: return "/reboot";
     case TgCommand::Ota: return "/ota";
     case TgCommand::OtaForce: return "/ota force";
+    case TgCommand::Reset: return "/reset";
     case TgCommand::None:
     default: return "desconhecido";
   }
@@ -651,6 +652,8 @@ void Telegram::begin(uint32_t nowMs) {
   m_gateBlockedSinceMs = 0;
   m_bootReason = currentBootReason();
   m_romReset = readRomResetCodes();
+  m_resetPending = 0;  // pedido de /reset nao sobrevive ao reboot
+  m_resetAskMs = 0;
   Serial.printf("TG: boot=%s | reset RTC %u/%u\n",
                 bootReasonDescription(m_bootReason),
                 static_cast<unsigned>(m_romReset.cpu0),
@@ -1073,6 +1076,11 @@ void Telegram::answerCommand(TgCommand command,
                                     sizeof(g_message));
       }
     }
+  } else if (command == TgCommand::Reset) {
+    // Fluxo em dois passos SEM reboot: a funcao apenas interpreta os argumentos,
+    // arma/confirma o pedido e preenche g_message. O envio segue pelo caminho
+    // comum abaixo (mesma sessao, mesmo log de falha).
+    answerReset(context);
   } else {
     return;
   }
@@ -1089,6 +1097,68 @@ void Telegram::answerCommand(TgCommand command,
   } else {
     Serial.printf("TG: resposta enviada %s\n", commandName(command));
   }
+}
+
+namespace {
+
+// Escopos do /reset (D25): nada armado, so' historico, historico + alertas.
+constexpr uint8_t kResetNone = 0;
+constexpr uint8_t kResetHistory = 1;
+constexpr uint8_t kResetAll = 2;
+
+}  // namespace
+
+void Telegram::answerReset(const TelegramContext &context) {
+  const ResetParse parsed = parseResetArgs(tgArgsOf(g_normalized));
+
+  if (parsed == ResetParse::INVALID) {
+    buildResetUsageMessage(g_message, sizeof(g_message));
+    return;
+  }
+
+  if (parsed != ResetParse::CONFIRM) {
+    // PASSO 1: so' arma. Nada e' apagado aqui - o operador confirma depois.
+    m_resetPending = (parsed == ResetParse::ALL) ? kResetAll : kResetHistory;
+    m_resetAskMs = millis();
+    Serial.printf("TG: /reset armado (%s)\n",
+                  m_resetPending == kResetAll ? "historico + alertas"
+                                              : "historico");
+    buildResetAskMessage(m_resetPending == kResetAll, g_message,
+                         sizeof(g_message));
+    return;
+  }
+
+  // PASSO 2: confirma o que estiver armado, desde que dentro do prazo. O pedido e'
+  // desarmado SEMPRE - um /reset ok nao fica valendo para a proxima vez.
+  const uint8_t pending = m_resetPending;
+  const uint32_t age = millis() - m_resetAskMs;
+  m_resetPending = kResetNone;
+  if (pending == kResetNone || age > TELEGRAM_RESET_CONFIRM_MS) {
+    Serial.println("TG: /reset ok sem pedido valido; nada foi apagado");
+    buildResetExpiredMessage(g_message, sizeof(g_message));
+    return;
+  }
+
+  uint16_t days = 0;
+  const bool historyOk =
+      context.history != nullptr && context.history->reset(days);
+  const bool alertsOk =
+      historyOk && pending == kResetAll && context.alerts != nullptr &&
+      context.alerts->resetLevel();
+
+  Serial.printf("TG: /reset confirmado (%s, %u dias, alertas=%s)\n",
+                pending == kResetAll ? "historico + alertas" : "historico",
+                static_cast<unsigned>(days),
+                (pending == kResetAll && !alertsOk) ? "nao" : "ok");
+
+  if (!historyOk) {
+    buildResetFailedMessage(
+        context.history == nullptr ? "histórico indisponível" : "LittleFS indisponível",
+        g_message, sizeof(g_message));
+    return;
+  }
+  buildResetDoneMessage(pending == kResetAll, days, g_message,
+                        sizeof(g_message));
 }
 
 void Telegram::handleReboot(int64_t chatId) {

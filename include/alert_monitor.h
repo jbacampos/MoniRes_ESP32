@@ -50,6 +50,16 @@ class AlertMonitor {
   alerts::ConfigError applyConfig(const alerts::Config &cfg, float volumeL,
                                   bool sampleValid);
 
+  // Reinicia o ESTADO dos alertas: nivel volta a NORMAL e a fila de pendentes e'
+  // descartada. A CONFIGURACAO (percentuais) e' preservada - o `/reset all` nao
+  // devolve 60/30/5 (ver D25).
+  //
+  // O proximo update() volta a avaliar partindo de NORMAL: se o tanque estiver
+  // de fato em atencao/critico, o alerta correspondente e' EMITIDO (o operador
+  // pediu para nascer limpo, nao para ignorar o estado real). Devolve false
+  // quando o estado nao pode ser persistido (RAM muda mesmo assim).
+  bool resetLevel();
+
   // Proxima mensagem a enviar (a mais antiga). false = nada pendente. A taxa
   // recente (include/rate.h) entra na mensagem quando o chamador a tem; sem base
   // (ou sem leitura) a linha da taxa simplesmente nao aparece.

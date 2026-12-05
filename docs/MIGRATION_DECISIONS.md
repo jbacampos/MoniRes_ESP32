@@ -564,6 +564,69 @@ sem checkpoint, a linha do `/status` com RTC e a ausencia dela em `/reboot` e
 `/ota`; `check_logic.py` mede o pior caso e repete os mesmos cenarios.
 
 
+## D25 - "/reset" em dois passos (zerar mínimos e máximos sem PC)
+
+**Decisao:** comando novo do Telegram, em DOIS passos, para colocar o aparelho em
+producao sem ligar no PC:
+
+```text
+/reset       -> arma o reset do historico (minimos e maximos)
+/reset all   -> arma o reset de fabrica (historico + estado dos alertas)
+/reset ok    -> confirma o que estiver armado
+```
+
+O pedido armado vive so' em RAM (um reboot desarma) e vale
+`TELEGRAM_RESET_CONFIRM_MS` = **2 min**: um `/reset` seguido de silencio nao apaga
+nada depois. `/reset ok` sem pedido valido responde "Nenhum reset aguardando
+confirmacao" e nao toca em nada. Argumento diferente de `all`/`ok` devolve o uso
+(o comando nunca e' ignorado em silencio).
+
+**O que o `/reset` apaga** (`History::reset`): `/h-days-a.dat`,
+`/h-days-b.dat` (anel de 30 dias), `/h-cur-a.dat`, `/h-cur-b.dat` (snapshot do
+dia) - e zera o estado em RAM (`m_acc`, `m_snap`, `m_haveTable`,
+`m_haveSnapshot`, `m_dayStarted`, `m_pending`, geracoes). O `/status` passa a
+mostrar `-` nas quatro linhas imediatamente; a primeira amostra valida comeca um
+dia novo e o proximo snapshot (ate 5 min) recria o arquivo. Os cronometros de
+`millis()` NAO sao zerados, para o snapshot nao disparar com o dia ainda vazio.
+
+**O que ele NAO apaga (de proposito):**
+
+| dado | onde | por que fica |
+|---|---|---|
+| limites de alerta (percentuais) | `/w-alerts-*.dat` | sao configuracao do operador, nao historico |
+| fila de publicacoes pendentes | `/queue*` | sao medicoes reais ainda nao publicadas |
+| offset do Telegram, marcadores OTA, contador de reinicios | NVS | nao tem relacao com minimos e maximos |
+
+**`/reset all`** acrescenta `AlertMonitor::resetLevel()`: nivel volta a NORMAL e a
+fila de alertas pendentes e' descartada - a configuracao continua igual. O
+`m_rebaselined` e' ligado de proposito, para o rebaseline pos-reboot nao desfazer
+o NORMAL em silencio; assim, se o tanque estiver REALMENTE em atencao/critico, o
+alerta correspondente e' emitido na avaliacao seguinte (o operador pediu para
+nascer limpo, nao para ignorar o estado real).
+
+**Sem reboot:** o efeito e' imediato e a resposta do comando ja informa quantos
+dias foram apagados. Falha de LittleFS nao e' escondida: a resposta diz
+`Falha ao apagar o histórico: <motivo>` e o aparelho segue operando.
+
+**Implementacao:** `TgCommand::Reset` + `parseResetArgs()` (puro) no parser;
+`Telegram::answerReset()` arma/confirma e preenche a mensagem, que sai pelo
+caminho comum de `answerCommand` (o `/reset` nunca reinicia);
+`TelegramContext::history` passou a `History *` (nao-const) para o reset;
+mensagens em `include/telegram_text.h` (pedido, conclusao, expirado, uso, falha);
+`/h` ganhou as duas sub-linhas.
+
+**Custo:** `TG_MESSAGE_MAX` 512 -> **640** e `kFormCapacity` 1664 -> **2048**
+(+128 B no buffer da mensagem, +384 B no formulario: **+512 B de RAM**, agora
+16,5%); `/h` 498 -> **610 B** de 640; flash +~2,4 KB. O prazo de 2 min aparece no
+texto como literal porque `telegram_text.h` e' puro (nao inclui `config.h`, que
+depende de `Arduino.h`): um `static_assert` em `config.h` amarra
+`TELEGRAM_RESET_CONFIRM_MS` ao texto.
+**Teste:** `hosttest.cpp` cobre o parser (`/reset`, `all`, `ok`, maiusculas,
+argumento invalido), `parseResetArgs`, as cinco mensagens, os tamanhos e a
+presenca no `/h`; `check_logic.py` confere os 9 tokens, as sub-linhas do `/h`, o
+prazo de 2 min e os limites de tamanho.
+
+
 ## Pendencias de medicao (nao decididas por suposicao)
 
 1. Atenuacao definitiva do ADC (D2). Curva de calibracao por mV: **implementada**
