@@ -91,7 +91,8 @@ static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
 // constexpr char FIRMWARE_VERSION[] = "2.2.5"; // Melhora mensagens de boot
 // constexpr char FIRMWARE_VERSION[] = "2.2.6"; // acerta o debug no boot
 // constexpr char FIRMWARE_VERSION[] = "2.3.0"; // /ota force
-constexpr char FIRMWARE_VERSION[] = "2.4.0"; // /reset em dois passos, com confirmacao de 2 min
+// constexpr char FIRMWARE_VERSION[] = "2.4.0"; // /reset em dois passos, com confirmacao de 2 min
+constexpr char FIRMWARE_VERSION[] = "2.4.1"; // /help em blocos
 
 // ---------------------------------------------------------------------------
 //  Hardware (ESP32 DevKit V1 30 pinos / WROOM-32)

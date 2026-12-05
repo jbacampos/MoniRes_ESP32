@@ -553,13 +553,20 @@ int main() {
 
   char help[TG_MESSAGE_MAX];
   buildHelpMessage(help, sizeof(help));
+  check(std::strstr(help, "<b>Comandos dispon\u00edveis</b>\n"
+                          "\n"
+                          "<u>Operacionais:</u>\n") == help,
+        "/h: titulo em negrito e subtitulo Operacionais sublinhado");
+  check(std::strstr(help, "\n\n<u>Administrativos:</u>\n") != nullptr,
+        "/h: Administrativos em bloco proprio, sublinhado");
   check(std::strstr(help, "\n/reboot - ") != nullptr,
         "/h: /reboot em linha propria, com descricao");
-  check(std::strstr(help, "\n/ota - ") != nullptr,
-        "/h: /ota em linha propria, com descricao");
+  check(std::strstr(help, "\n/ota [force] - instala uma nova vers\u00e3o") !=
+            nullptr,
+        "/h: /ota com a opcao force na propria linha");
 
   const char *helpCommands[] = {"/help", "/status", "/warnings", "/reboot",
-                                "/ota"};
+                                "/ota", "/reset"};
   bool helpOk = true;
   for (const char *command : helpCommands) {
     if (std::strstr(help, command) == nullptr) {
@@ -567,9 +574,35 @@ int main() {
       std::printf("        faltou no /h: %s\n", command);
     }
   }
-  check(helpOk, "/h lista os cinco comandos (com /h, /s e /w como abreviacoes)");
-  check(std::strstr(help, "\n  /ota force - ") != nullptr,
-        "/h documenta o /ota force");
+  check(helpOk, "/h lista os seis comandos (com /h, /s e /w como abreviacoes)");
+  check(std::strstr(help, "com a op\u00e7\u00e3o force") != nullptr &&
+            std::strstr(help, "com a op\u00e7\u00e3o all") != nullptr,
+        "/h documenta /ota force e /reset all nas continuacoes");
+
+  // Recuo: o Telegram colapsa espacos ASCII fora de <pre>, entao o /h usa NBSP.
+  // Confere a CONTAGEM de NBSP antes de cada linha recuada.
+  auto nbspIndent = [&help](const char *line) {
+    const char *found = std::strstr(help, line);
+    if (found == nullptr || found == help) {
+      return -1;
+    }
+    int count = 0;
+    const char *p = found - 1;
+    while (p >= help && static_cast<unsigned char>(*p) == 0xA0) {
+      ++count;
+      --p;
+    }
+    return count;
+  };
+  check(nbspIndent("[a] = aten\u00e7\u00e3o (1 a 100)") == 4 &&
+            nbspIndent("[c] = cr\u00edtico (1 a 100)") == 4 &&
+            nbspIndent("[m] = margem de retorno (1 a 100)") == 4 &&
+            nbspIndent("ex.: /w 30 20 5") == 4,
+        "/h: sub-linhas do /w recuadas em 4 NBSP (recuo sobrevive ao Telegram)");
+  check(nbspIndent("ou a que estiver publicada (com a op\u00e7\u00e3o force)") ==
+                15 &&
+            nbspIndent("ou todos os dados (com a op\u00e7\u00e3o all)") == 15,
+        "/h: continuacoes de /ota e /reset recuadas em 15 NBSP");
   std::printf("        /h: %u de %u bytes\n",
               static_cast<unsigned>(std::strlen(help)),
               static_cast<unsigned>(TG_MESSAGE_MAX));
@@ -704,9 +737,9 @@ int main() {
   check(std::strlen(resetMessage) < TG_MESSAGE_MAX,
         "/reset cabe em TG_MESSAGE_MAX");
 
-  check(std::strstr(help, "\n  /reset - ") != nullptr &&
-            std::strstr(help, "\n  /reset all - ") != nullptr,
-        "/h documenta /reset e /reset all");
+  check(std::strstr(help, "\n/reset [all] - apaga m\u00ednimos e m\u00e1ximos") !=
+            nullptr,
+        "/h documenta o /reset com a opcao all");
 
   // -------------------------------------------------------------------------
   //  Aviso de boot: tres linhas, sem volume

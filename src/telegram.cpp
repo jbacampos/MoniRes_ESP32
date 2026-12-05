@@ -35,10 +35,10 @@ char g_body[TELEGRAM_BODY_MAX];
 // Formulario do sendMessage: prefixo ("chat_id=...&parse_mode=HTML&text=", ~42 B
 // com um chat_id de 12 digitos) + texto URL-encoded. O urlEncode() gasta ate 3 B
 // por byte do texto, entao a capacidade cobre 3 x TG_MESSAGE_MAX + prefixo
-// (3 x 640 + 42 = 1962) com folga. Aumentar TG_MESSAGE_MAX exige rever este
+// (3 x 768 + 42 = 2346) com folga. Aumentar TG_MESSAGE_MAX exige rever este
 // valor; sem isso, uma mensagem grande deixaria de ser enviada (urlEncode
 // devolve 0 e sendMessage falha).
-constexpr size_t kFormCapacity = 2048;
+constexpr size_t kFormCapacity = 2432;
 char g_form[kFormCapacity];
 
 // Invariante do par acima: se TG_MESSAGE_MAX crescer (ver include/telegram_text.h)

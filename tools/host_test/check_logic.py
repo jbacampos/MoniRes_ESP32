@@ -583,6 +583,24 @@ def help_text_from_header():
     return tg_text_literals('buildHelpMessage')
 
 
+def help_text_rendered():
+    """/h RENDERIZADO: o C++ injeta os recuos em NBSP por %s.
+
+    buildHelpMessage monta 4 sub-linhas com recuo de 4 NBSP e 2 continuacoes com
+    15 NBSP (fillNbsp). Aqui o espelho substitui os seis %s na mesma ordem, para
+    medir o tamanho real da mensagem e conferir o recuo.
+    """
+    partes = help_text_from_header().split('%s')
+    if len(partes) != 7:
+        raise SystemExit('/h: esperados 6 recuos %%s, encontrados %d'
+                         % (len(partes) - 1))
+    recuos = ['\u00a0' * 4] * 4 + ['\u00a0' * 15] * 2
+    texto = partes[0]
+    for recuo, parte in zip(recuos, partes[1:]):
+        texto += recuo + parte
+    return texto
+
+
 def parser_command_tokens():
     text = read_header('telegram_text.h')
     return sorted(set(re.findall(r'tgMatchCommand\(out,\s*"(/[^"]+)"\)', text)))
@@ -1149,7 +1167,7 @@ def main():
     #  /h: lista completa (inclusive /reboot e /ota)
     # -----------------------------------------------------------------------
     print('\n== /h: lista de comandos ==')
-    ajuda = help_text_from_header()
+    ajuda = help_text_rendered()
     tokens = parser_command_tokens()
     check(tokens == ['/h', '/help', '/ota', '/reboot', '/reset', '/s',
                      '/status', '/w', '/warnings'],
@@ -1164,13 +1182,23 @@ def main():
     linhas = ajuda.split('\n')
     check(any(linha.startswith('/reboot - ') for linha in linhas),
           '/h: /reboot em linha propria, com descricao')
-    check(any(linha.startswith('/ota - ') for linha in linhas),
-          '/h: /ota em linha propria, com descricao')
-    check(any(linha.startswith('  /ota force - ') for linha in linhas),
-          '/h: /ota force documentado como sub-linha')
-    check(any(linha.startswith('  /reset - ') for linha in linhas) and
-          any(linha.startswith('  /reset all - ') for linha in linhas),
-          '/h: /reset e /reset all documentados')
+    check(any(linha.startswith('/ota [force] - ') for linha in linhas),
+          '/h: /ota com a opcao force na propria linha')
+    check(any(linha.startswith('/reset [all] - ') for linha in linhas),
+          '/h: /reset com a opcao all na propria linha')
+    check(ajuda.startswith('<b>Comandos disponíveis</b>\n\n<u>Operacionais:</u>\n'),
+          '/h: titulo em negrito e subtitulo sublinhado')
+    check('\n\n<u>Administrativos:</u>\n' in ajuda,
+          '/h: Administrativos em bloco proprio, sublinhado')
+
+    # Recuo em NBSP (o Telegram colapsa espacos ASCII fora de <pre>).
+    nbsp = '\u00a0'
+    check(('#' + nbsp * 4 + '[a] = atenção (1 a 100)') in
+          ('#' + ajuda.replace('\n', '#')),
+          '/h: sub-linhas do /w recuadas em 4 NBSP')
+    check(('#' + nbsp * 15 + 'ou a que estiver publicada') in
+          ('#' + ajuda.replace('\n', '#')),
+          '/h: continuacao do /ota recuada em 15 NBSP')
 
     # /reset (dois passos): os literais ficam no header e o espelho confere que o
     # prazo mostrado ao operador e' o mesmo do config.h, nao um numero solto.

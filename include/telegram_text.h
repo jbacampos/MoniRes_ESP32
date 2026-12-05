@@ -67,12 +67,13 @@ enum class TgCommand : uint8_t {
 };
 
 // Tamanho maximo de uma mensagem enviada (texto puro, antes do URL-encoding).
-// 640 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
-// comandos (~570 B, medido no teste de host) e o /status no pior caso (~495 B,
-// ja com a linha de reinicios do D21/D24). Como o urlEncode() expande cada byte
-// nao seguro em 3 (espaco -> %20), o formulario em src/telegram.cpp
-// (kFormCapacity) e' dimensionado para 3 x este valor + o prefixo do chat_id.
-constexpr size_t TG_MESSAGE_MAX = 640;
+// 768 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
+// comandos (~700 B, medido no teste de host, ja com os recuos em NBSP) - e o
+// /status no pior caso (~495 B, ja com a linha de reinicios do D21/D24). Como o
+// urlEncode() expande cada byte nao seguro em 3 (espaco -> %20), o formulario em
+// src/telegram.cpp (kFormCapacity) e' dimensionado para 3 x este valor + o
+// prefixo do chat_id.
+constexpr size_t TG_MESSAGE_MAX = 768;
 
 // ---------------------------------------------------------------------------
 //  Comandos
@@ -655,24 +656,53 @@ inline void buildStatusMessage(const TelegramStatusData &data,
            uptime, reboot);
 }
 
-// Mensagem do /help: todos os comandos que existem no firmware, na mesma ordem
-// do parser. /reboot e /ota entram sem abreviacao porque sao irreversiveis.
+// Mensagem do /help: titulo em negrito, dois blocos (operacionais e
+// administrativos) com o subtitulo sublinhado, nomes separados por "|" e as
+// sub-linhas recuadas.
+//
+// RECUO: fora de <pre> o Telegram colapsa espacos ASCII (foi por isso que a
+// tabela do /status precisou de <pre>), entao o recuo usa ESPACO NAO SEPARAVEL
+// (U+00A0, 2 bytes em UTF-8 -> %C2%A0 no URL-encoding). Assim o /h mantem o
+// negrito e o sublinhado, que <pre> nao permitiria.
+inline void fillNbsp(char *out, size_t outSize, size_t count) {
+  size_t pos = 0;
+  for (size_t i = 0; i < count && pos + 2 < outSize; ++i) {
+    out[pos++] = '\xC2';
+    out[pos++] = '\xA0';
+  }
+  out[pos] = '\0';
+}
+
 inline void buildHelpMessage(char *out, size_t outSize) {
+  // 4 colunas para as sub-linhas do /w; 15 para as continuacoes de /ota e
+  // /reset, alinhadas sob a descricao ("/ota [force] - " e "/reset [all] - "
+  // tem a mesma largura).
+  char indent4[11];
+  char indent15[33];
+  fillNbsp(indent4, sizeof(indent4), 4);
+  fillNbsp(indent15, sizeof(indent15), 15);
+
   snprintf(out, outSize,
-           TG_TEXT("Comandos disponíveis:\n"
-                   "/help ou /h - lista de comandos disponíveis\n"
-                   "/status ou /s - situação atual do reservatório\n"
+           TG_TEXT("<b>Comandos disponíveis</b>\n"
+                   "\n"
+                   "<u>Operacionais:</u>\n"
+                   "/help | /h - lista os comandos\n"
+                   "/status | /s – mostra a situação atual\n"
+                   "/warnings | /w – lista os limites de alertas de nível\n"
+                   "/w [a] [c] [m] – define os limites percentuais de atenção, "
+                   "crítico e margem de retorno\n"
+                   "%s[a] = atenção (1 a 100)\n"
+                   "%s[c] = crítico (1 a 100)\n"
+                   "%s[m] = margem de retorno (1 a 100)\n"
+                   "%sex.: /w 30 20 5\n"
+                   "\n"
+                   "<u>Administrativos:</u>\n"
                    "/reboot - reinicia o dispositivo\n"
-                   "/ota - instala a versão publicada, se mais nova\n"
-                   "  /ota force - instala mesmo igual ou anterior\n"
-                   "  /reset - apaga mínimos e máximos (confirme com /reset ok)\n"
-                   "  /reset all - apaga também o estado dos alertas\n"
-                   "/warnings ou /w - limites e alertas de nível\n"
-                   "  /w [a] [c] [m] - aplica limites percentuais de atenção, crítico e margem de retorno\n"
-                   "    [a] = atenção (1 a 100)\n"
-                   "    [c] = crítico (1 a 100)\n"
-                   "    [m] = margem de retorno (1 a 100)\n"
-                   "    ex.: /w 30 20 5"));
+                   "/ota [force] - instala uma nova versão (se disponível)\n"
+                   "%sou a que estiver publicada (com a opção force)\n"
+                   "/reset [all] - apaga mínimos e máximos\n"
+                   "%sou todos os dados (com a opção all)"),
+           indent4, indent4, indent4, indent4, indent15, indent15);
 }
 
 // ---------------------------------------------------------------------------

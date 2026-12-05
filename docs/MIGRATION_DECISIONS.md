@@ -627,6 +627,57 @@ presenca no `/h`; `check_logic.py` confere os 9 tokens, as sub-linhas do `/h`, o
 prazo de 2 min e os limites de tamanho.
 
 
+## D26 - Layout do /help: titulo, blocos e recuos
+
+**Decisao:** o `/help` passou a ter a forma aprovada (imagem de referencia):
+
+```text
+<b>Comandos disponíveis</b>
+
+<u>Operacionais:</u>
+/help | /h - lista os comandos
+/status | /s – mostra a situação atual
+/warnings | /w – lista os limites de alertas de nível
+/w [a] [c] [m] – define os limites percentuais de atenção, crítico e margem de retorno
+····[a] = atenção (1 a 100)
+····[c] = crítico (1 a 100)
+····[m] = margem de retorno (1 a 100)
+····ex.: /w 30 20 5
+
+<u>Administrativos:</u>
+/reboot - reinicia o dispositivo
+/ota [force] - instala uma nova versão (se disponível)
+···············ou a que estiver publicada (com a opção force)
+/reset [all] - apaga mínimos e máximos
+···············ou todos os dados (com a opção all)
+```
+
+(`·` = espaco NAO separavel; as tags aparecem cruas aqui so' para documentacao.)
+
+**O que mudou:** titulo em negrito **sem dois-pontos**, dois blocos com subtitulo
+sublinhado (`<u>`), nomes separados por `|`, descricao com o mesmo separador da
+imagem (hifen em `/help` e nos administrativos, travessao nos demais), sub-linhas
+do `/w` recuadas em 4 colunas e as continuacoes de `/ota` e `/reset` recuadas em
+15 colunas (alinhadas sob a descricao - as duas tem a mesma largura de prefixo).
+`/reset ok` (confirmacao) continua documentado nas mensagens do proprio comando,
+nao no `/h`.
+
+**Por que NBSP e nao espacos:** fora de `<pre>` o Telegram colapsa espacos ASCII -
+foi exatamente o motivo pelo qual a tabela do `/status` precisou de `<pre>`. Como
+`<pre>` nao admite negrito nem sublinhado, o recuo usa **U+00A0 (2 bytes em
+UTF-8)**, montado por `fillNbsp()`; o `urlEncode()` o envia como `%C2%A0`.
+
+**Custo:** `TG_MESSAGE_MAX` 640 -> **768** e `kFormCapacity` 2048 -> **2432**
+(+128 B no buffer da mensagem e +384 B no formulario: **+512 B de RAM**). O `/h`
+renderizado mede **709 dos 768 B** (o `/status` no pior caso continua em 494).
+Flash: +~0,2 KB.
+**Teste:** `hosttest.cpp` confere o titulo em negrito, os dois subtitulos
+sublinhados, `/ota [force]`/`/reset [all]` nas proprias linhas, as continuacoes
+documentadas e a **contagem** de NBSP antes de cada linha recuada;
+`check_logic.py` monta o `/h` renderizado (substituindo os seis `%s` pelos
+recuos), mede os 709 B e valida o mesmo recuo.
+
+
 ## Pendencias de medicao (nao decididas por suposicao)
 
 1. Atenuacao definitiva do ADC (D2). Curva de calibracao por mV: **implementada**
