@@ -649,7 +649,7 @@ inline void buildHelpMessage(char *out, size_t outSize) {
 // deixaria o operador sem saber se o comando foi aceito.
 inline void buildRebootMessage(char *out, size_t outSize) {
   snprintf(out, outSize,
-           TG_TEXT("Reinicialização solicitada pelo Telegram. O dispositivo "
+           TG_TEXT("Reinicialização solicitada. O dispositivo "
                    "será reiniciado."));
 }
 
