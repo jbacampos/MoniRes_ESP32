@@ -438,18 +438,42 @@ def status_table(rows):
 
 
 def wifi_line(ssid, rssi):
-    """Copia de formatWifiLine (linha nova do /status)."""
+    """Copia de formatWifiLine (linha de rede do /status).
+
+    O literal comeca com '\n': no /status ele entra como bloco proprio, depois da
+    tabela, e o separador e' a quebra embutida (nao um '\n' extra no formato).
+    """
     if not ssid:
-        return 'Rede wi-fi: sem conex\u00e3o'
-    return 'Rede wi-fi: %s RSSI: %d dBm' % (ssid, rssi)
+        return '\nRede wi-fi: sem conex\u00e3o'
+    return '\nRede wi-fi: %s   RSSI: %d dBm' % (ssid, rssi)
+
+
+def heap_k(bytes_value):
+    """Copia de formatHeapK: heap em KB arredondado ("84k")."""
+    return '%dk' % ((bytes_value + 512) // 1024)
+
+
+def reboot_line(data):
+    """Copia de formatRebootLine (linha de diagnostico do /status)."""
+    if boot_reason_is_expected(data.get('boot_reason_code')):
+        return ''
+    rom = 'RTC %d/%d' % (data['rom_cpu0'], data['rom_cpu1'])
+    if not data.get('previous_valid'):
+        return 'Rein\u00edcios: %d | \u00faltimo: %s | %s' % (
+            data['boot_count'], data['boot_reason'], rom)
+    return 'Rein\u00edcios: %d | \u00faltimo: %s, %s, heap %s/%s | %s' % (
+        data['boot_count'], data['boot_reason'],
+        uptime_text(data['previous_uptime']), heap_k(data['previous_heap']),
+        heap_k(data['previous_min_heap']), rom)
 
 
 def status_message(data):
-    """Copia de buildStatusMessage (com a linha de rede antes do firmware)."""
+    """Copia de buildStatusMessage (rede antes da versao, reinicios no fim)."""
     table = status_table(data['rows'])
     rate = rate_text(data['rate'], data['has_rate'])
     wifi = wifi_line(data['ssid'], data['rssi'])
     uptime = uptime_text(data['uptime'])
+    reboot = '\n' + reboot_line(data) if data.get('has_reboot') else ''
     if not data['has_level']:
         return ('Volume atual: sem leitura\n'
                 '\n'
@@ -458,7 +482,8 @@ def status_message(data):
                 '%s\n'
                 '%s\n'
                 'Vers\u00e3o: %s\n'
-                'Uptime: %s' % (rate, table, wifi, data['version'], uptime))
+                'Uptime: %s%s' % (rate, table, wifi, data['version'], uptime,
+                                  reboot))
     return ('Volume atual: %s\n'
             '\n'
             '%s\n'
@@ -468,8 +493,8 @@ def status_message(data):
             '%s\n'
             '%s\n'
             'Vers\u00e3o: %s\n'
-            'Uptime: %s' % (BADGES[data['level']], liters_keycap(data['volume']),
-                            rate, table, wifi, data['version'], uptime))
+            'Uptime: %s%s' % (BADGES[data['level']], liters_keycap(data['volume']),
+                              rate, table, wifi, data['version'], uptime, reboot))
 
 
 def url_encoded_length(text):
@@ -571,14 +596,45 @@ def parser_command_tokens():
 #  buildBootMessage em telegram_text.h). Este teste le o formato do header e
 #  falha se a linha de volume voltar.
 # ---------------------------------------------------------------------------
+def header_slice(start_marker, length=1600, name='telegram_text.h'):
+    """Trecho de um header do projeto a partir de um marcador (lê literais)."""
+    text = read_header(name)
+    start = text.index(start_marker)
+    return text[start:start + length]
+
+
 def boot_format_from_header():
-    return tg_text_literals('buildBootMessage')
+    """Literais do corpo do aviso de boot.
+
+    buildBootMessage tem TRES chamadas de TG_TEXT - a linha "Rodou", o bloco com
+    o codigo do RTC e o corpo -, entao aqui o trecho inteiro da funcao e'
+    devolvido e o teste procura os literais dentro dele.
+    """
+    return header_slice('inline void buildBootMessage', 2600)
 
 
-def boot_message(reason, version, note=''):
-    """Copia de buildBootMessage (tres linhas + nota opcional)."""
-    return 'Reiniciado.\nMotivo: %s\nVersão: %s%s%s' % (
-        reason, version, '\n' if note else '', note)
+def boot_reason_is_expected(code_name):
+    """Copia de bootReasonIsExpected: /reboot e /ota nao levam diagnostico."""
+    return code_name in ('SOFTWARE_RESTART', 'OTA')
+
+
+def boot_message(reason, version, note='', ran=None, reason_code=None,
+                 rom=(15, 14)):
+    """Copia de buildBootMessage: 3 linhas + nota + bloco de diagnostico."""
+    detail = ''
+    if not boot_reason_is_expected(reason_code):
+        line = ''
+        if ran is not None:
+            line = 'Rodou %s | heap %s (m\u00edn %s)' % (
+                uptime_text(ran['uptime']), heap_k(ran['heap']),
+                heap_k(ran['min_heap']))
+            if ran['rssi'] < 0:
+                line += ' | RSSI %d dBm' % ran['rssi']
+        rom_text = 'RTC %d/%d' % rom
+        block = ('%s\n%s' % (line, rom_text)) if line else rom_text
+        detail = '\n\n<blockquote>%s</blockquote>' % block
+    return 'Reiniciado.\nMotivo: %s\nVersão: %s%s%s%s' % (
+        reason, version, '\n' if note else '', note, detail)
 
 
 def main():
@@ -942,9 +998,10 @@ def main():
     #  /status: linha de rede e limites de buffer
     # -----------------------------------------------------------------------
     print('\n== /status: linha de rede wi-fi ==')
-    check(wifi_line('Bavi_NET_2G', -67) == 'Rede wi-fi: Bavi_NET_2G RSSI: -67 dBm',
-          'conectado: "Rede wi-fi: <SSID> RSSI: -yy dBm"')
-    check(wifi_line('', 0) == 'Rede wi-fi: sem conex\u00e3o',
+    check(wifi_line('Bavi_NET_2G', -67) ==
+          '\nRede wi-fi: Bavi_NET_2G   RSSI: -67 dBm',
+          'conectado: "\nRede wi-fi: <SSID>   RSSI: -yy dBm"')
+    check(wifi_line('', 0) == '\nRede wi-fi: sem conex\u00e3o',
           'sem conexao: linha fixa, sem RSSI')
 
     worst = {
@@ -961,6 +1018,19 @@ def main():
         'rssi': -100,
         'version': '9.9.9',
         'uptime': 0xFFFFFFFF,
+        # Linha de reinicios no pior caso: contador de 5 digitos, a causa mais
+        # longa ("Watchdog de interrupcao"), heap de 3 digitos em KB e o codigo
+        # cru do RTC no maior valor.
+        'has_reboot': True,
+        'boot_count': 99999,
+        'boot_reason': 'Watchdog de interrup\u00e7\u00e3o',
+        'boot_reason_code': 'INT_WATCHDOG',
+        'rom_cpu0': 255,
+        'rom_cpu1': 255,
+        'previous_valid': True,
+        'previous_uptime': 0xFFFFFFFF,
+        'previous_heap': 131072,
+        'previous_min_heap': 131072,
     }
     message = status_message(worst)
     size = len(message.encode('utf-8'))
@@ -971,6 +1041,29 @@ def main():
     check(size < TG_MESSAGE_MAX,
           '/status do pior caso cabe em TG_MESSAGE_MAX (%d de %d bytes)'
           % (size, TG_MESSAGE_MAX))
+    check(message.endswith(
+        '\nRein\u00edcios: 99999 | \u00faltimo: Watchdog de interrup\u00e7\u00e3o, '
+        '49710d 6h 28m, heap 128k/128k | RTC 255/255'),
+          'a linha de reinicios fecha o /status (contador, causa, uptime, heap, RTC)')
+
+    sem_checkpoint = dict(worst, previous_valid=False, boot_count=1,
+                          boot_reason='Energiza\u00e7\u00e3o',
+                          boot_reason_code='POWER_ON')
+    check(status_message(sem_checkpoint).endswith(
+        '\nRein\u00edcios: 1 | \u00faltimo: Energiza\u00e7\u00e3o | RTC 255/255'),
+          'sem checkpoint da execucao anterior: contador, causa e RTC')
+
+    for code in ('SOFTWARE_RESTART', 'OTA'):
+        pedido_status = status_message(dict(worst, boot_reason_code=code))
+        check('Rein\u00edcios' not in pedido_status,
+              '/status: reinicio comandado (%s) sem linha de diagnostico' % code)
+
+    sem_reinicio = status_message({key: value for key, value in worst.items()
+                                   if key != 'has_reboot'
+                                   and not key.startswith('boot_')
+                                   and not key.startswith('previous_')})
+    check('Rein\u00edcios' not in sem_reinicio,
+          'sem dados de reinicio o /status nao ganha linha extra')
 
     prefix = len('chat_id=-1001234567890&parse_mode=HTML&text=')
     encoded = url_encoded_length(message)
@@ -1073,6 +1166,8 @@ def main():
           '/h: /reboot em linha propria, com descricao')
     check(any(linha.startswith('/ota - ') for linha in linhas),
           '/h: /ota em linha propria, com descricao')
+    check(any(linha.startswith('  /ota force - ') for linha in linhas),
+          '/h: /ota force documentado como sub-linha')
 
     tamanho = len(ajuda.encode('utf-8'))
     print('        /h: %d bytes de %d' % (tamanho, TG_MESSAGE_MAX))
@@ -1084,25 +1179,69 @@ def main():
           % (prefixo + codificado, FORM_CAPACITY))
 
     # -----------------------------------------------------------------------
-    #  Aviso de boot: tres linhas, sem volume
+    #  Aviso de boot: tres linhas, sem volume (+ diagnostico da execucao anterior)
     # -----------------------------------------------------------------------
     print('\n== aviso de boot ==')
     formato = boot_format_from_header()
-    check(formato == 'Reiniciado.\nMotivo: %s\nVersão: %s%s%s',
-          'aviso de boot = Reiniciado./Motivo/Versão (3 linhas + nota opcional)')
-    check('Volume' not in formato and '%s\n\n' not in formato,
+    check('"Reiniciado.\\n"' in formato and '"Motivo: %s\\n"' in formato
+          and '"Versão: %s%s%s%s"' in formato,
+          'aviso de boot = Reiniciado./Motivo/Versão (+ nota e diagnostico)')
+    check('Volume' not in formato and '"\\n\\n"' not in formato,
           'aviso de boot sem linha de volume nem bloco de digitos')
+    check('Rodou %s | heap %s' in formato and 'RSSI %d dBm' in formato,
+          'aviso de boot traz a execucao anterior (uptime, heap e RSSI)')
+    check('"\\n\\n<blockquote>%s\\nRTC %u/%u</blockquote>"' in formato
+          and '"\\n\\n<blockquote>RTC %u/%u</blockquote>"' in formato,
+          'diagnostico em bloco ao final, com o codigo cru do RTC')
+    trecho_esperado = header_slice('inline bool bootReasonIsExpected', 400,
+                                   'boot_reason.h')
+    check('BOOT_REASON_SOFTWARE_RESTART' in trecho_esperado
+          and 'BOOT_REASON_OTA' in trecho_esperado
+          and 'BROWNOUT' not in trecho_esperado
+          and 'TASK_WATCHDOG' not in trecho_esperado,
+          'so /reboot e /ota suprimem o diagnostico (D22)')
 
-    simples = boot_message('Reinício (/reboot)', '2.2.2')
+    simples = boot_message('Reinício (/reboot)', '2.2.2',
+                           reason_code='SOFTWARE_RESTART')
     check(simples == 'Reiniciado.\nMotivo: Reinício (/reboot)\nVersão: 2.2.2',
           'aviso de boot renderizado: %r' % simples)
     check('\u20e3' not in simples,
           'aviso de boot sem digitos-emoji (nenhum volume no corpo)')
 
-    com_nota = boot_message('Energização', '2.2.2', 'OTA: não atualizado (x)')
-    check(com_nota.count('\n') == 3
-          and com_nota.endswith('\nOTA: não atualizado (x)'),
-          'a nota do /ota entra como quarta linha, depois da versao')
+    com_nota = boot_message('Energização', '2.2.2', 'OTA: não atualizado (x)',
+                            reason_code='POWER_ON')
+    check(com_nota.endswith('\nOTA: não atualizado (x)\n\n'
+                            '<blockquote>RTC 15/14</blockquote>'),
+          'a nota do /ota entra depois da versao, antes do bloco')
+
+    anterior = {'uptime': 4 * 3600 + 12 * 60, 'heap': 86016,
+                'min_heap': 21504, 'rssi': -67}
+    com_anterior = boot_message('Watchdog de tarefa', '2.2.2', '',
+                                anterior, 'TASK_WATCHDOG')
+    check(com_anterior.endswith(
+        '\n\n<blockquote>Rodou 4h 12m | heap 84k (m\u00edn 21k) | '
+        'RSSI -67 dBm\nRTC 15/14</blockquote>'),
+        'a execucao anterior fecha o aviso em bloco, com o RTC: %r'
+        % com_anterior)
+    sem_rssi = boot_message('Energização', '2.2.2', '',
+                            dict(anterior, rssi=0), 'POWER_ON')
+    check(sem_rssi.endswith(
+        '\n\n<blockquote>Rodou 4h 12m | heap 84k (m\u00edn 21k)\n'
+        'RTC 15/14</blockquote>') and 'RSSI' not in sem_rssi,
+          'sem Wi-Fi no checkpoint o bloco termina no heap + RTC')
+    boot_sem_checkpoint = boot_message('Watchdog de hardware', '2.2.2', '',
+                                       None, 'HARDWARE_WATCHDOG')
+    check(boot_sem_checkpoint.endswith(
+        '\n\n<blockquote>RTC 15/14</blockquote>'),
+          'sem checkpoint o bloco traz so o codigo do RTC')
+
+    pedido = boot_message('Reinício (/reboot)', '2.2.2', '', anterior,
+                          'SOFTWARE_RESTART')
+    check(pedido == 'Reiniciado.\nMotivo: Reinício (/reboot)\nVersão: 2.2.2',
+          '/reboot: aviso termina na versao, sem diagnostico')
+    pedido = boot_message('Atualização OTA (/ota)', '2.2.2', '', anterior, 'OTA')
+    check('Rodou' not in pedido and 'blockquote' not in pedido,
+          '/ota: aviso sem diagnostico')
 
     print('\n%s (%d falha(s))'
           % ('TODOS OS TESTES PASSARAM' if failures == 0 else 'HOUVE FALHAS', failures))

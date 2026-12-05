@@ -61,14 +61,19 @@ struct Release {
 // Consulta a ultima release e compara com a versao instalada. NAO baixa imagem
 // e NAO grava flash: e o passo que o /ota executa DURANTE o atendimento do
 // comando, para responder "ha versao nova?" com a verdade e evitar reboot
-// inutil. Result::OK = existe versao posterior com o asset esperado (nesse caso
-// `out` fica preenchida). Exige Wi-Fi e NTP ja ativos; sem eles devolve
-// NO_NETWORK.
-Result check(Release &out);
+// inutil. Result::OK = a release pode ser instalada (nesse caso `out` fica
+// preenchida). Exige Wi-Fi e NTP ja ativos; sem eles devolve NO_NETWORK.
+//
+// `force` (/ota force) aceita a tag publicada mesmo igual ou anterior a
+// instalada - serve para reinstalar a imagem do GitHub ou voltar a uma versao
+// anterior. Rascunho, pre-lancamento e tag com formato invalido continuam
+// recusados (ota_version::shouldInstall).
+Result check(Release &out, bool force = false);
 
 // Executa a tentativa. `bootMs` serve apenas para o log (marca do inicio do
-// setup); `wifi` e bombeado enquanto espera rede/relogio.
-Result attempt(uint32_t bootMs, WiFiManager &wifi);
+// setup); `wifi` e bombeado enquanto espera rede/relogio. `force` vem do
+// marcador NVS gravado pelo /ota force.
+Result attempt(uint32_t bootMs, WiFiManager &wifi, bool force = false);
 
 // Texto curto do resultado, para o Serial (nunca contem token/credencial).
 const char *resultText(Result result);

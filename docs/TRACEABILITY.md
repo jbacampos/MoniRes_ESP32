@@ -23,7 +23,7 @@ Todos os arquivos abaixo foram copiados byte a byte e tiveram o SHA-256 conferid
 | `include/history_record.h` | `include/history_record.h` | 1 | copia identica (formato persistido) |
 | `include/alerts.h` | `include/alerts.h` | 1 | copia identica (logica pura) |
 | `include/telegram_text.h` | `include/telegram_text.h` | 1 | copia identica (textos/comandos) |
-| `include/boot_reason.h` | `include/boot_reason.h` | 1 | copia identica (tabela de textos) |
+| `include/boot_reason.h` | `include/boot_reason.h` | 1 | tabela de textos preservada; codigos 10..12 e classificador puro (D8/D20) |
 | `tools/host_test/hosttest.cpp` | `tools/host_test/hosttest.cpp` | 1 | copia identica |
 | `tools/host_test/check_logic.py` | `tools/host_test/check_logic.py` | 1 | copia identica |
 > **Atualizacao posterior (2026-12-03):** a calibracao foi SUBSTITUIDA pela curva
@@ -90,6 +90,7 @@ volume.cpp          B3441BDD6458A48F40E1EF9E206A80C1FEA4F1A8FF61D5436DD4F36CA4C5
 | `docs/TRACEABILITY.md` | 1 | este documento |
 | `data/.gitkeep` | 1 | mantem a pasta `data/` para `uploadfs` |
 | `src/main.cpp` (esqueleto) | 1 | contrato de compilacao dos modulos puros |
+| `include/boot_record.h`, `src/boot_record.cpp` | 15 | registro de reinicios em NVS: contador, checkpoint e diagnostico (D21) |
 
 ## Regras de rastreabilidade
 

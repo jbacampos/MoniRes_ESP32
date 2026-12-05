@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_rom_sys.h>
 #include <esp_system.h>
 
 #include <ctype.h>
@@ -34,10 +35,10 @@ char g_body[TELEGRAM_BODY_MAX];
 // Formulario do sendMessage: prefixo ("chat_id=...&parse_mode=HTML&text=", ~42 B
 // com um chat_id de 12 digitos) + texto URL-encoded. O urlEncode() gasta ate 3 B
 // por byte do texto, entao a capacidade cobre 3 x TG_MESSAGE_MAX + prefixo
-// (3 x 448 + 42 = 1386) com folga. Aumentar TG_MESSAGE_MAX exige rever este
+// (3 x 512 + 42 = 1578) com folga. Aumentar TG_MESSAGE_MAX exige rever este
 // valor; sem isso, uma mensagem grande deixaria de ser enviada (urlEncode
 // devolve 0 e sendMessage falha).
-constexpr size_t kFormCapacity = 1536;
+constexpr size_t kFormCapacity = 1664;
 char g_form[kFormCapacity];
 
 // Invariante do par acima: se TG_MESSAGE_MAX crescer (ver include/telegram_text.h)
@@ -479,35 +480,81 @@ uint8_t currentBootReason() {
   // PRIORIDADE sobre esp_reset_reason(), que sozinho nao distingue uma
   // atualizacao OTA de um /reboot - os dois reiniciam por software. O marcador
   // e consumido aqui: vale para ESTE boot e nao contamina os seguintes.
-  if (ota_marker::consumeApplied()) {
-    return BOOT_REASON_OTA;
-  }
-  switch (esp_reset_reason()) {
-    case ESP_RST_POWERON:
-      return BOOT_REASON_POWER_ON;
-    case ESP_RST_INT_WDT:
-    case ESP_RST_TASK_WDT:
-    case ESP_RST_WDT:
-      return BOOT_REASON_HARDWARE_WATCHDOG;
-    case ESP_RST_PANIC:
-      return BOOT_REASON_EXCEPTION;
-    case ESP_RST_SW:
-      return BOOT_REASON_SOFTWARE_RESTART;
-    case ESP_RST_DEEPSLEEP:
-      return BOOT_REASON_DEEP_SLEEP;
-    case ESP_RST_EXT:
-      return BOOT_REASON_EXTERNAL_SYSTEM;
-    default:
-      return BOOT_REASON_UNKNOWN;
-  }
+  const bool otaMarker = ota_marker::consumeApplied();
+
+  // ResetCause (include/boot_reason.h) espelha esp_reset_reason_t para que a
+  // classificacao seja PURA e testavel no host. Se o SDK mudar os valores, a
+  // compilacao quebra AQUI, em vez de trocar os motivos em silencio.
+  static_assert(static_cast<int>(ESP_RST_UNKNOWN) ==
+                    static_cast<int>(ResetCause::UNKNOWN),
+                "ResetCause::UNKNOWN desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_POWERON) ==
+                    static_cast<int>(ResetCause::POWER_ON),
+                "ResetCause::POWER_ON desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_EXT) ==
+                    static_cast<int>(ResetCause::EXT_PIN),
+                "ResetCause::EXT_PIN desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_SW) ==
+                    static_cast<int>(ResetCause::SOFTWARE),
+                "ResetCause::SOFTWARE desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_PANIC) ==
+                    static_cast<int>(ResetCause::PANIC),
+                "ResetCause::PANIC desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_INT_WDT) ==
+                    static_cast<int>(ResetCause::INT_WDT),
+                "ResetCause::INT_WDT desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_TASK_WDT) ==
+                    static_cast<int>(ResetCause::TASK_WDT),
+                "ResetCause::TASK_WDT desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_WDT) ==
+                    static_cast<int>(ResetCause::WDT),
+                "ResetCause::WDT desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_DEEPSLEEP) ==
+                    static_cast<int>(ResetCause::DEEP_SLEEP),
+                "ResetCause::DEEP_SLEEP desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_BROWNOUT) ==
+                    static_cast<int>(ResetCause::BROWNOUT),
+                "ResetCause::BROWNOUT desalinhado do ESP-IDF");
+  static_assert(static_cast<int>(ESP_RST_SDIO) ==
+                    static_cast<int>(ResetCause::SDIO),
+                "ResetCause::SDIO desalinhado do ESP-IDF");
+
+  return classifyResetCause(static_cast<ResetCause>(esp_reset_reason()),
+                            otaMarker);
 }
 
-void buildStatusData(const TelegramContext &context, TelegramStatusData &data) {
+// Codigo CRU do registro de reset do RTC, por CPU (rom/rtc.h via esp_rom_sys.h).
+// Nao passa por esp_reset_reason(): e' o que distingue RTCWDT_BROWN_OUT_RESET
+// (15), RTCWDT_RTC_RESET (16) e POWERON_RESET (1) - os casos que o motivo
+// classificado colapsa. Ver a tabela em include/boot_reason.h.
+RomResetCodes readRomResetCodes() {
+  RomResetCodes codes;
+  codes.cpu0 = static_cast<uint8_t>(esp_rom_get_reset_reason(0));
+  codes.cpu1 = static_cast<uint8_t>(esp_rom_get_reset_reason(1));
+  return codes;
+}
+
+void buildStatusData(const TelegramContext &context, uint8_t bootReason,
+                     RomResetCodes romReset, TelegramStatusData &data) {
   data = TelegramStatusData();
   data.hasVolume = context.sampleValid;
   data.volumeL = context.volumeL;
   data.hasRate = context.hasRate;
   data.rateLpm = context.rateLpm;
+
+  // Diagnostico de reinicios: contador deste boot, causa, checkpoint da execucao
+  // anterior (include/boot_record.h) e o codigo cru do RTC. Sem contador e sem
+  // checkpoint os dados nao entram; em reinicio comandado a linha nao aparece
+  // (formatRebootLine aplica a mesma regra do aviso de boot).
+  if (context.bootCount != 0 || context.previousRun != nullptr) {
+    data.hasRebootInfo = true;
+    data.bootCount = context.bootCount;
+    data.bootReason = bootReason;
+    data.romReset = romReset;
+    if (context.previousRun != nullptr) {
+      data.previousRun = *context.previousRun;
+    }
+  }
 
   // Rede Wi-Fi: o contexto entrega a constante de credentials.h (ponteiro
   // estatico); a copia limitada mantem a camada de texto independente do
@@ -567,6 +614,7 @@ const char *commandName(TgCommand command) {
     case TgCommand::Warnings: return "/warnings";
     case TgCommand::Reboot: return "/reboot";
     case TgCommand::Ota: return "/ota";
+    case TgCommand::OtaForce: return "/ota force";
     case TgCommand::None:
     default: return "desconhecido";
   }
@@ -602,6 +650,11 @@ void Telegram::begin(uint32_t nowMs) {
   m_gateBlocked = false;
   m_gateBlockedSinceMs = 0;
   m_bootReason = currentBootReason();
+  m_romReset = readRomResetCodes();
+  Serial.printf("TG: boot=%s | reset RTC %u/%u\n",
+                bootReasonDescription(m_bootReason),
+                static_cast<unsigned>(m_romReset.cpu0),
+                static_cast<unsigned>(m_romReset.cpu1));
   m_bootNoticeAttempts = 0;
   m_bootNoticeSent = false;
   m_polls = 0;
@@ -762,7 +815,7 @@ void Telegram::setOtaFailure(const char *reason) {
            TG_TEXT("OTA: não atualizado (%s)"), reason);
 }
 
-void Telegram::sendBootNotice(uint32_t nowMs) {
+void Telegram::sendBootNotice(uint32_t nowMs, const LastRun *previousRun) {
   if (m_bootNoticeSent ||
       m_bootNoticeAttempts >= TELEGRAM_BOOT_NOTICE_MAX_ATTEMPTS) {
     return;
@@ -774,9 +827,13 @@ void Telegram::sendBootNotice(uint32_t nowMs) {
   }
 
   // Sem volume: o aviso sai ~1 s apos o boot, com a media movel ainda quase
-  // vazia - o numero nao seria o volume do tanque (ver buildBootMessage).
-  buildBootMessage(m_bootReason, FIRMWARE_VERSION, g_message, sizeof(g_message),
-                   m_otaFailure);
+  // vazia - o numero nao seria o volume do tanque (ver buildBootMessage). O que
+  // entra e' o diagnostico da execucao anterior (uptime/heap/RSSI), que e' o
+  // que torna um reinicio isolado investigavel sem serial monitor.
+  buildBootMessage(
+      m_bootReason, FIRMWARE_VERSION,
+      previousRun != nullptr ? *previousRun : LastRun(), m_romReset, g_message,
+      sizeof(g_message), m_otaFailure);
   ++m_bootNoticeAttempts;
   if (sendMessage(chatId, g_message)) {
     m_bootNoticeSent = true;
@@ -811,7 +868,7 @@ void Telegram::pollOnce(uint32_t nowMs, const TelegramContext &context) {
     return;
   }
 
-  sendBootNotice(nowMs);
+  sendBootNotice(nowMs, context.previousRun);
   flushPendingAlerts(nowMs, context);
 
   const char *offset = m_firstPoll ? "-1" : nullptr;
@@ -966,17 +1023,17 @@ void Telegram::answerCommand(TgCommand command,
     handleReboot(chatId);
     return;
   }
-  if (command == TgCommand::Ota) {
+  if (command == TgCommand::Ota || command == TgCommand::OtaForce) {
     // Fluxo proprio: offset + marcador NVS, confirma e reinicia. A consulta ao
     // GitHub acontece no boot, nunca aqui.
-    handleOta(chatId);
+    handleOta(chatId, command == TgCommand::OtaForce);
     return;
   }
   if (command == TgCommand::Help) {
     buildHelpMessage(g_message, sizeof(g_message));
   } else if (command == TgCommand::Status) {
     TelegramStatusData data;
-    buildStatusData(context, data);
+    buildStatusData(context, m_bootReason, m_romReset, data);
     buildStatusMessage(data, FIRMWARE_VERSION, context.uptimeS, g_message,
                        sizeof(g_message));
   } else if (command == TgCommand::Warnings) {
@@ -1101,20 +1158,30 @@ void Telegram::rejectOta(int64_t chatId, const char *reason) {
   }
 }
 
-void Telegram::handleOta(int64_t chatId) {
+void Telegram::handleOta(int64_t chatId, bool force) {
   // Sequencia: consulta a release com o Telegram ainda atendendo o comando ->
-  // responde sem reiniciar quando nao ha versao posterior ou quando a consulta
-  // falha -> so reinicia quando ha versao posterior, e entao o boot seguinte
-  // baixa, grava e reinicia na imagem nova.
+  // responde sem reiniciar quando nao ha versao a instalar ou quando a consulta
+  // falha -> so reinicia quando ha o que instalar, e entao o boot seguinte baixa,
+  // grava e reinicia na imagem nova.
+  //
+  // `force` (/ota force) muda apenas a REGRA DE ACEITACAO da tag: igual ou
+  // anterior tambem serve. Rascunho/pre-lancamento e tag invalida continuam
+  // recusados, e todo o resto do caminho (tamanho, digest, particao) e' o mesmo.
   //
   // A sessao TLS do Telegram e fechada antes da consulta: o GitHub abre a dele,
   // e duas sessoes TLS simultaneas no ESP32 seriam heap desperdicado.
   closeClient();
 
   github_ota::Release release;
-  const github_ota::Result check = github_ota::check(release);
+  const github_ota::Result check = github_ota::check(release, force);
 
   if (check == github_ota::Result::NOT_NEWER) {
+    if (force) {
+      Serial.println("TG: /ota force recusado (rascunho/pre-lancamento)");
+      buildOtaForceRefusedMessage(g_message, sizeof(g_message));
+      sendOtaInfo(chatId, g_message, "/ota force recusado");
+      return;
+    }
     buildOtaUpToDateMessage(release.tag, FIRMWARE_VERSION,
                             github_ota::resultTextTelegram(check), g_message,
                             sizeof(g_message));
@@ -1130,24 +1197,29 @@ void Telegram::handleOta(int64_t chatId) {
     return;
   }
 
-  // Ha versao posterior: os dois estados precisam sobreviver ao reinicio - o
+  // Ha o que instalar: os dois estados precisam sobreviver ao reinicio - o
   // offset do update (para o Telegram nao reenviar /ota) e o marcador do pedido
-  // (para o boot saber que deve instalar). O offset vem primeiro: sem ele o
-  // comando voltaria e o dispositivo entraria em ciclo.
+  // (para o boot saber que deve instalar, e se e' forcado). O offset vem
+  // primeiro: sem ele o comando voltaria e o dispositivo entraria em ciclo.
   if (!persistUpdateOffset(m_updateOffset)) {
     rejectOta(chatId, "offset nao persistido");
     return;
   }
-  if (!ota_marker::setRequest()) {
+  if (!ota_marker::setRequest(force)) {
     rejectOta(chatId, "marcador NVS nao gravado");
     return;
   }
-  Serial.printf("TG: marcador OTA gravado (offset=%lld, %s -> %s)\n",
+  Serial.printf("TG: marcador OTA gravado (offset=%lld, %s -> %s%s)\n",
                 static_cast<long long>(m_updateOffset), FIRMWARE_VERSION,
-                release.tag);
+                release.tag, force ? ", forcado" : "");
 
-  buildOtaFoundMessage(release.tag, FIRMWARE_VERSION, release.assetSize,
-                       g_message, sizeof(g_message));
+  if (force) {
+    buildOtaForcedMessage(release.tag, FIRMWARE_VERSION, release.assetSize,
+                          g_message, sizeof(g_message));
+  } else {
+    buildOtaFoundMessage(release.tag, FIRMWARE_VERSION, release.assetSize,
+                         g_message, sizeof(g_message));
+  }
   closeClient();
   const bool connected = ensureConnection(millis());
   const bool sent = connected && sendMessage(chatId, g_message);

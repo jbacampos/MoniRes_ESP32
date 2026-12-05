@@ -9,6 +9,7 @@
 
 #include "alerts.h"
 #include "moving_average.h"
+#include "ota_version.h"
 #include "publish_policy.h"
 #include "telegram_text.h"
 #include "volume.h"
@@ -417,13 +418,13 @@ int main() {
 
   char wifi[80];
   formatWifiLine(status, wifi, sizeof(wifi));
-  check(std::strcmp(wifi, "Rede wi-fi: Bavi_NET_2G RSSI: -67 dBm") == 0,
-        "conectado: \"Rede wi-fi: <SSID> RSSI: -yy dBm\"");
+  check(std::strcmp(wifi, "\nRede wi-fi: Bavi_NET_2G   RSSI: -67 dBm") == 0,
+        "conectado: \"\\nRede wi-fi: <SSID>   RSSI: -yy dBm\"");
 
   TelegramStatusData noWifi;
   formatWifiLine(noWifi, wifi, sizeof(wifi));
-  check(std::strcmp(wifi, "Rede wi-fi: sem conexao") == 0 ||
-            std::strcmp(wifi, "Rede wi-fi: sem conex\u00e3o") == 0,
+  check(std::strcmp(wifi, "\nRede wi-fi: sem conex\u00e3o") == 0 ||
+            std::strcmp(wifi, "\nRede wi-fi: sem conexao") == 0,
         "sem conexao: linha fixa, sem RSSI");
 
   char message[TG_MESSAGE_MAX];
@@ -435,8 +436,9 @@ int main() {
         "o termo antigo (Firmware) nao aparece mais no /status");
 
   // Pior caso: quatro periodos com 5 digitos, volume maximo, taxa de 4 digitos,
-  // SSID de 32 caracteres, RSSI -100 e uptime maximo. O espelho em Python mede
-  // 386 dos 448 bytes de TG_MESSAGE_MAX.
+  // SSID de 32 caracteres, RSSI -100, uptime maximo E a linha de reinicios com
+  // contador de 5 digitos, a causa mais longa e heap de 3 digitos. O espelho em
+  // Python mede o mesmo cenario contra TG_MESSAGE_MAX.
   TelegramStatusData widest = status;
   widest.volumeL = 41520.0f;
   widest.level = alerts::Level::CRITICAL;
@@ -444,6 +446,15 @@ int main() {
   std::snprintf(widest.wifiSsid, sizeof(widest.wifiSsid), "%s",
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
   widest.wifiRssi = -100;
+  widest.hasRebootInfo = true;
+  widest.bootCount = 99999;
+  widest.bootReason = BOOT_REASON_INT_WATCHDOG;
+  widest.previousRun.valid = true;
+  widest.previousRun.uptimeS = 0xFFFFFFFFu;
+  widest.previousRun.freeHeap = 131072;     // 128k
+  widest.previousRun.minFreeHeap = 131072;  // 128k
+  widest.romReset.cpu0 = 255;
+  widest.romReset.cpu1 = 255;
   char widestMessage[TG_MESSAGE_MAX];
   buildStatusMessage(widest, "9.9.9", 0xFFFFFFFFu, widestMessage,
                      sizeof(widestMessage));
@@ -557,19 +568,82 @@ int main() {
     }
   }
   check(helpOk, "/h lista os cinco comandos (com /h, /s e /w como abreviacoes)");
+  check(std::strstr(help, "\n  /ota force - ") != nullptr,
+        "/h documenta o /ota force");
   std::printf("        /h: %u de %u bytes\n",
               static_cast<unsigned>(std::strlen(help)),
               static_cast<unsigned>(TG_MESSAGE_MAX));
   check(std::strlen(help) < TG_MESSAGE_MAX, "/h cabe em TG_MESSAGE_MAX");
 
   // -------------------------------------------------------------------------
+  //  /ota force: parser, regra de aceitacao e mensagens
+  // -------------------------------------------------------------------------
+  std::printf("\n== /ota force ==\n");
+
+  char normalized[64];
+  check(parseTgCommand("/ota", normalized, sizeof(normalized)) ==
+            TgCommand::Ota,
+        "parser: /ota continua sendo o comando normal");
+  check(parseTgCommand("/ota force", normalized, sizeof(normalized)) ==
+            TgCommand::OtaForce,
+        "parser: /ota force e' aceito");
+  check(parseTgCommand("/OTA FORCE", normalized, sizeof(normalized)) ==
+            TgCommand::OtaForce,
+        "parser: /OTA FORCE (maiusculas) tambem e' aceito");
+  check(parseTgCommand("/ota forc", normalized, sizeof(normalized)) ==
+                TgCommand::None &&
+            parseTgCommand("/ota force 2", normalized, sizeof(normalized)) ==
+                TgCommand::None &&
+            parseTgCommand("/ota 1", normalized, sizeof(normalized)) ==
+                TgCommand::None,
+        "parser: argumento diferente de force invalida o comando");
+
+  check(ota_version::shouldInstall("2.2.7", "2.2.6", false) &&
+            !ota_version::shouldInstall("2.2.6", "2.2.6", false) &&
+            !ota_version::shouldInstall("2.2.5", "2.2.6", false),
+        "sem force: so' a versao estritamente posterior e' instalada");
+  check(ota_version::shouldInstall("2.2.6", "2.2.6", true) &&
+            ota_version::shouldInstall("2.2.5", "2.2.6", true) &&
+            ota_version::shouldInstall("2.2.7", "2.2.6", true),
+        "com force: igual, anterior ou posterior sao instaladas");
+  check(!ota_version::shouldInstall("2.2", "2.2.6", true) &&
+            !ota_version::shouldInstall("v2.2.6-rc1", "2.2.6", true) &&
+            !ota_version::shouldInstall("", "2.2.6", true),
+        "force nao aceita tag invalida (formato/sufixo)");
+
+  char forced[TG_MESSAGE_MAX];
+  buildOtaForcedMessage("2.2.7", "2.2.6", 1057789u, forced, sizeof(forced));
+  check(std::strstr(forced, "Instala\u00e7\u00e3o for\u00e7ada: 2.2.7\n") ==
+                forced &&
+            std::strstr(forced, "Instalada: 2.2.6") != nullptr &&
+            std::strstr(forced, "Reiniciando para instalar.") != nullptr,
+        "/ota force: a mensagem diz que a instalacao e' forcada");
+  std::printf("        /ota force: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(forced)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+  check(std::strlen(forced) < TG_MESSAGE_MAX,
+        "/ota force cabe em TG_MESSAGE_MAX");
+
+  buildOtaForceRefusedMessage(forced, sizeof(forced));
+  check(std::strstr(forced, "Instala\u00e7\u00e3o for\u00e7ada recusada") ==
+                forced &&
+            std::strstr(forced, "continua em opera") != nullptr,
+        "/ota force: recusa por rascunho/pre-lancamento tem texto proprio");
+
+  // -------------------------------------------------------------------------
   //  Aviso de boot: tres linhas, sem volume
   // -------------------------------------------------------------------------
   std::printf("\n== aviso de boot ==\n");
 
+  // Codigo cru do RTC usado nos testes: 15 = RTCWDT_BROWN_OUT_RESET no CPU0 e
+  // 14 = EXT_CPU_RESET no CPU1 (o par tipico de um corte de energia).
+  RomResetCodes rom;
+  rom.cpu0 = 15;
+  rom.cpu1 = 14;
+
   char bootNotice[TG_MESSAGE_MAX];
-  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", bootNotice,
-                   sizeof(bootNotice));
+  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", LastRun(), rom,
+                   bootNotice, sizeof(bootNotice));
   check(std::strstr(bootNotice, "Reiniciado.\nMotivo: ") == bootNotice,
         "/boot: Reiniciado. e o motivo nas duas primeiras linhas");
   check(std::strstr(bootNotice, "\nVersão: 2.2.2") != nullptr,
@@ -583,10 +657,175 @@ int main() {
               static_cast<unsigned>(TG_MESSAGE_MAX));
 
   char bootNote[TG_MESSAGE_MAX];
-  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", bootNote,
-                   sizeof(bootNote), "OTA: não atualizado (x)");
+  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", LastRun(), rom,
+                   bootNote, sizeof(bootNote), "OTA: não atualizado (x)");
   check(std::strstr(bootNote, "\nOTA: não atualizado") != nullptr,
         "/boot: nota do /ota entra depois da versao");
+
+  // -------------------------------------------------------------------------
+  //  Diagnostico de reinicios: causa do reset (D20) e execucao anterior (D21)
+  // -------------------------------------------------------------------------
+  std::printf("\n== diagnostico de reinicios ==\n");
+
+  check(classifyResetCause(ResetCause::POWER_ON, false) ==
+                BOOT_REASON_POWER_ON &&
+            classifyResetCause(ResetCause::EXT_PIN, false) ==
+                BOOT_REASON_EXTERNAL_SYSTEM &&
+            classifyResetCause(ResetCause::SOFTWARE, false) ==
+                BOOT_REASON_SOFTWARE_RESTART &&
+            classifyResetCause(ResetCause::PANIC, false) ==
+                BOOT_REASON_EXCEPTION &&
+            classifyResetCause(ResetCause::DEEP_SLEEP, false) ==
+                BOOT_REASON_DEEP_SLEEP,
+        "causas basicas do reset classificadas pela tabela pura");
+
+  check(classifyResetCause(ResetCause::TASK_WDT, false) ==
+                BOOT_REASON_TASK_WATCHDOG &&
+            classifyResetCause(ResetCause::INT_WDT, false) ==
+                BOOT_REASON_INT_WATCHDOG &&
+            classifyResetCause(ResetCause::WDT, false) ==
+                BOOT_REASON_HARDWARE_WATCHDOG,
+        "os tres watchdogs tem motivos distintos (D20)");
+  check(std::strcmp(bootReasonDescription(BOOT_REASON_TASK_WATCHDOG),
+                    "Watchdog de tarefa") == 0 &&
+            std::strcmp(bootReasonDescription(BOOT_REASON_INT_WATCHDOG),
+                        "Watchdog de interrup\u00e7\u00e3o") == 0 &&
+            std::strcmp(bootReasonDescription(BOOT_REASON_HARDWARE_WATCHDOG),
+                        "Watchdog de hardware") == 0,
+        "textos dos tres watchdogs tambem distintos");
+  check(classifyResetCause(ResetCause::BROWNOUT, false) ==
+                BOOT_REASON_BROWNOUT &&
+            std::strcmp(bootReasonDescription(BOOT_REASON_BROWNOUT),
+                        "Queda de tens\u00e3o") == 0,
+        "brownout deixa de cair em \"Desconhecido\" (D8)");
+  check(classifyResetCause(ResetCause::UNKNOWN, false) ==
+                BOOT_REASON_UNKNOWN &&
+            classifyResetCause(ResetCause::SDIO, false) == BOOT_REASON_UNKNOWN,
+        "SDIO/desconhecido nao recebem rotulo inventado");
+
+  bool otaWins = true;
+  for (uint8_t raw = 0; raw <= 10; ++raw) {
+    if (classifyResetCause(static_cast<ResetCause>(raw), true) !=
+        BOOT_REASON_OTA) {
+      otaWins = false;
+    }
+  }
+  check(otaWins, "marca de OTA tem prioridade sobre qualquer causa do reset");
+
+  LastRun ran;
+  ran.valid = true;
+  ran.uptimeS = 4u * 3600u + 12u * 60u;
+  ran.freeHeap = 86016;     // 84k
+  ran.minFreeHeap = 21504;  // 21k
+  ran.rssi = -67;
+
+  char bootWithRun[TG_MESSAGE_MAX];
+  buildBootMessage(BOOT_REASON_TASK_WATCHDOG, "2.2.2", ran, rom, bootWithRun,
+                   sizeof(bootWithRun));
+  check(std::strstr(bootWithRun,
+                    "Motivo: Watchdog de tarefa\n"
+                    "Vers\u00e3o: 2.2.2\n"
+                    "\n"
+                    "<blockquote>Rodou 4h 12m | heap 84k (m\u00edn 21k) | "
+                    "RSSI -67 dBm\n"
+                    "RTC 15/14</blockquote>") != nullptr,
+        "/boot: diagnostico ao final, em bloco, com o codigo cru do RTC");
+  check(std::strstr(bootWithRun, "Volume") == nullptr,
+        "/boot: o diagnostico nao trouxe o volume de volta");
+  std::printf("        /boot com diagnostico: %u de %u bytes\n",
+              static_cast<unsigned>(std::strlen(bootWithRun)),
+              static_cast<unsigned>(TG_MESSAGE_MAX));
+
+  LastRun noRssi = ran;
+  noRssi.rssi = 0;
+  char bootNoRssi[TG_MESSAGE_MAX];
+  buildBootMessage(BOOT_REASON_POWER_ON, "2.2.2", noRssi, rom, bootNoRssi,
+                   sizeof(bootNoRssi));
+  check(std::strstr(bootNoRssi, "Rodou 4h 12m | heap 84k (m\u00edn 21k)\n"
+                                "RTC 15/14</blockquote>") != nullptr &&
+            std::strstr(bootNoRssi, "RSSI") == nullptr,
+        "/boot: sem Wi-Fi no checkpoint o bloco termina no heap + RTC");
+
+  // Sem checkpoint (primeiro boot depois de gravar a imagem) o bloco fica so
+  // com o codigo do RTC - o diagnostico continua existindo.
+  char bootNoRun[TG_MESSAGE_MAX];
+  buildBootMessage(BOOT_REASON_HARDWARE_WATCHDOG, "2.2.2", LastRun(), rom,
+                   bootNoRun, sizeof(bootNoRun));
+  check(std::strstr(bootNoRun, "\n\n<blockquote>RTC 15/14</blockquote>") !=
+            nullptr,
+        "/boot: sem checkpoint o bloco traz so o codigo do RTC");
+
+  // D22: reinicio pedido pelo operador nao leva diagnostico.
+  check(bootReasonIsExpected(BOOT_REASON_SOFTWARE_RESTART) &&
+            bootReasonIsExpected(BOOT_REASON_OTA) &&
+            !bootReasonIsExpected(BOOT_REASON_POWER_ON) &&
+            !bootReasonIsExpected(BOOT_REASON_HARDWARE_WATCHDOG) &&
+            !bootReasonIsExpected(BOOT_REASON_TASK_WATCHDOG) &&
+            !bootReasonIsExpected(BOOT_REASON_INT_WATCHDOG) &&
+            !bootReasonIsExpected(BOOT_REASON_BROWNOUT) &&
+            !bootReasonIsExpected(BOOT_REASON_EXCEPTION),
+        "so /reboot e /ota sao reinicios esperados");
+
+  char bootRequested[TG_MESSAGE_MAX];
+  buildBootMessage(BOOT_REASON_SOFTWARE_RESTART, "2.2.2", ran, rom,
+                   bootRequested, sizeof(bootRequested));
+  check(std::strcmp(bootRequested,
+                    "Reiniciado.\n"
+                    "Motivo: Rein\u00edcio (/reboot)\n"
+                    "Vers\u00e3o: 2.2.2") == 0,
+        "/reboot: o aviso termina na versao, sem diagnostico");
+  buildBootMessage(BOOT_REASON_OTA, "2.2.2", ran, rom, bootRequested,
+                   sizeof(bootRequested));
+  check(std::strstr(bootRequested, "blockquote") == nullptr &&
+            std::strstr(bootRequested, "Rodou") == nullptr &&
+            std::strstr(bootRequested, "RTC") == nullptr,
+        "/ota: o aviso nao leva diagnostico");
+
+  TelegramStatusData rebootData;
+  rebootData.hasRebootInfo = true;
+  rebootData.bootCount = 7;
+  rebootData.bootReason = BOOT_REASON_TASK_WATCHDOG;
+  rebootData.previousRun = ran;
+  rebootData.romReset = rom;
+  char rebootLine[112];
+  formatRebootLine(rebootData, rebootLine, sizeof(rebootLine));
+  check(std::strcmp(rebootLine,
+                    "Rein\u00edcios: 7 | \u00faltimo: Watchdog de tarefa, "
+                    "4h 12m, heap 84k/21k | RTC 15/14") == 0,
+        "/status: linha de reinicios com contador, causa, uptime, heap e RTC");
+
+  char statusWithReboot[TG_MESSAGE_MAX];
+  buildStatusMessage(rebootData, "2.2.2", 60u, statusWithReboot,
+                     sizeof(statusWithReboot));
+  check(std::strstr(statusWithReboot, "Uptime: 1m\nRein\u00edcios: 7 | ") !=
+            nullptr,
+        "/status: a linha de reinicios fecha a mensagem");
+
+  TelegramStatusData rebootNoRun;
+  rebootNoRun.hasRebootInfo = true;
+  rebootNoRun.bootCount = 1;
+  rebootNoRun.bootReason = BOOT_REASON_POWER_ON;
+  rebootNoRun.romReset = rom;
+  formatRebootLine(rebootNoRun, rebootLine, sizeof(rebootLine));
+  check(std::strcmp(rebootLine,
+                    "Rein\u00edcios: 1 | \u00faltimo: Energiza\u00e7\u00e3o | "
+                    "RTC 15/14") == 0,
+        "/status: sem checkpoint a linha traz contador, causa e RTC");
+
+  // D24: em reinicio comandado a linha do /status tambem nao aparece.
+  TelegramStatusData requestedData = rebootData;
+  requestedData.bootReason = BOOT_REASON_SOFTWARE_RESTART;
+  formatRebootLine(requestedData, rebootLine, sizeof(rebootLine));
+  check(rebootLine[0] == '\0', "/status: /reboot nao gera linha de reinicios");
+  requestedData.bootReason = BOOT_REASON_OTA;
+  formatRebootLine(requestedData, rebootLine, sizeof(rebootLine));
+  check(rebootLine[0] == '\0', "/status: /ota nao gera linha de reinicios");
+
+  char statusNoReboot[TG_MESSAGE_MAX];
+  buildStatusMessage(empty, "9.9.9", 60u, statusNoReboot,
+                     sizeof(statusNoReboot));
+  check(std::strstr(statusNoReboot, "Rein\u00edcios") == nullptr,
+        "/status: sem dados de reinicio nenhuma linha extra aparece");
 
   std::printf("\n== formato do display (showNumberDec + ponto de milhar) ==\n");
   struct Case {

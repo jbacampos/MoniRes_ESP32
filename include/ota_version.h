@@ -117,4 +117,24 @@ inline bool isNewer(const char *published, const char *installed) {
   return compare(candidate, current) > 0;
 }
 
+// Regra de ACEITACAO da tag publicada, usada pelo modulo OTA:
+//   - normal: a tag tem de ser estritamente posterior a instalada;
+//   - /ota force: a tag so precisa ser VALIDA - igual ou ate anterior a
+//     instalada, para reinstalar a imagem publicada (rollback ou recuperacao de
+//     uma gravacao suspeita);
+//   - tag invalida nunca e' aceita, com ou sem force: rascunho/pre-lancamento e
+//     validacao de formato continuam barrados.
+// Funcao pura (sem Arduino, rede ou flash): coberta pelos testes de host.
+inline bool shouldInstall(const char *published, const char *installed,
+                          bool force) {
+  Semver candidate;
+  if (!parse(published, candidate)) {
+    return false;
+  }
+  if (!force) {
+    return isNewer(published, installed);
+  }
+  return true;
+}
+
 }  // namespace ota_version

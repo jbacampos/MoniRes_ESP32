@@ -338,6 +338,232 @@ volume agrupado cabe exatamente: `103.780`).
 **Teste:** `check_logic.py` compara a tabela caractere a caractere e
 `hosttest.cpp` confere as linhas de 8 colunas, o cabecalho e o separador.
 
+## D20 - Motivos de reset separados e brownout mapeado
+
+**Decisao:** os tres watchdogs do ESP32 deixaram de compartilhar um unico texto e
+o brownout passou a ter motivo proprio (fecha a pendencia D8):
+
+| codigo | causa (ESP-IDF) | texto no Telegram |
+|--------|-----------------|-------------------|
+| 2 | `ESP_RST_WDT` (RTC/outros) | Watchdog de hardware |
+| 10 | `ESP_RST_BROWNOUT` | Queda de tensao |
+| 11 | `ESP_RST_TASK_WDT` (IDLE0) | Watchdog de tarefa |
+| 12 | `ESP_RST_INT_WDT` (300 ms) | Watchdog de interrupcao |
+
+Antes, um reinicio por task WDT e um por brownout chegavam ao operador como
+"Watchdog de hardware" ou "Desconhecido" - justamente a informacao que se precisa
+quando o aparelho reinicia sozinho no meio do dia, sem serial monitor. Os codigos
+1..9 permanecem com o mesmo significado (a tabela e' estavel).
+
+**Implementacao:** `include/boot_reason.h` ganhou o enum `ResetCause`, com os
+MESMOS valores de `esp_reset_reason_t`, e a funcao pura
+`classifyResetCause(ResetCause, bool otaMarker)` - antes a traducao era um
+`switch` dentro de `src/telegram.cpp`, sem teste. `currentBootReason()` passou a
+ser uma linha: consome a marca de OTA e delega a classificacao. Um bloco de
+`static_assert` compara cada valor de `ResetCause` com o do SDK dentro de
+`currentBootReason()`: se o ESP-IDF renumerar as causas, a compilacao quebra em
+vez de trocar os motivos em silencio.
+
+Detalhes: `ResetCause::EXT_PIN` (e nao `EXTERNAL`) porque `Arduino.h` define
+`#define EXTERNAL 0`; `ESP_RST_SDIO` e' classificado como "Desconhecido" (a placa
+nao usa SDIO) em vez de receber um rotulo inventado; a marca de OTA continua
+tendo prioridade sobre qualquer causa.
+
+**Custo:** nenhum em RAM/flash relevante - so textos e uma tabela `switch`.
+**Teste:** `hosttest.cpp` percorre as causas, exige textos distintos para os tres
+watchdogs, cobre o brownout e verifica a prioridade da marca de OTA sobre as 11
+causas.
+
+## D21 - Registro de reinicios em NVS (diagnostico sem serial)
+
+**Decisao:** cada boot grava na NVS o contador de reinicios e o checkpoint da
+execucao em andamento, para que o reinicio seguinte seja diagnosticavel pelo
+proprio Telegram.
+
+```text
+namespace monrst (+ ~20 B):
+  ver = 1        layout do registro
+  cnt            quantos boots o aparelho ja deu
+  up, fh, mh, rs uptime, heap livre, heap minimo e RSSI do ULTIMO checkpoint
+```
+
+**Fluxo:**
+1. `boot_record::begin()` roda no comeco do `setup()`, antes dos servicos: le
+   `cnt` e o checkpoint da execucao ANTERIOR, incrementa o contador e regrava o
+   checkpoint zerado (`up = 0`). Se esta execucao nao chegar ao primeiro
+   checkpoint periodico, o proximo boot relata "rodou ~0 s" - correto.
+2. `boot_record::checkpoint()` roda a cada `BOOT_RECORD_CHECKPOINT_MS` (5 min,
+   alinhado ao snapshot do historico) com uptime, `ESP.getFreeHeap()`,
+   `ESP.getMinFreeHeap()` e o RSSI do Wi-Fi (0 = sem conexao).
+3. O aviso de boot ganhou um bloco de diagnostico (`Rodou 4h 12m | heap 84k
+   (min 21k) | RSSI -67 dBm`) e o `/status` ganhou uma linha (`Reinicios: 12 |
+   ultimo: Watchdog de tarefa, 4h 12m, heap 84k/21k`), sempre como ULTIMA linha.
+   O bloco do aviso de boot so entra em reinicio NAO esperado, ao final e dentro
+   de `<blockquote>` (D22).
+
+**Por que NVS:** o checkpoint e' um commit de ~20 B; no LittleFS cada gravacao
+custaria um bloco de 4 KiB (200x mais desgaste) para o mesmo conteudo. 288
+commits por dia ficam muito abaixo do limite da flash.
+
+**Granularidade:** o uptime da execucao anterior e' o do ultimo checkpoint
+(+-5 min). RSSI zero significa "sem Wi-Fi no checkpoint", nao sinal 0 dBm. A
+linha so aparece no aviso de boot quando existe checkpoint (o primeiro boot
+depois de gravar a imagem nao tem).
+
+**Custo:** `TG_MESSAGE_MAX` 480 -> **512** e `kFormCapacity` 1536 -> **1664**:
+com a linha de reinicios o `/status` no pior caso passou de 391 para **480 B** -
+encostava no limite antigo e nao sobrava margem. O aviso de boot vai de ~70 para
+~140 B. Em RAM sao **+96 B** (32 do buffer da mensagem, 128 do formulario).
+**Teste:** `hosttest.cpp` cobre a classificacao, a linha do aviso de boot com e
+sem RSSI, a linha do `/status` com e sem checkpoint e o pior caso de tamanho;
+`check_logic.py` mede o mesmo cenario no espelho (480 de 512 bytes).
+
+
+## D22 - Diagnostico de reinicio: so quando interessa, em bloco no fim
+
+**Decisao:** o diagnostico da execucao anterior (uptime, heap, RSSI) deixou de
+aparecer em todo boot:
+
+1. **Reinicio esperado nao leva diagnostico.** `bootReasonIsExpected()` (puro,
+   em `include/boot_reason.h`) cobre `/reboot` (`BOOT_REASON_SOFTWARE_RESTART`)
+   e `/ota` (`BOOT_REASON_OTA`): nesses dois o operador sabe o que aconteceu e a
+   informacao so competia com o que interessa. Todo o resto - energizacao,
+   brownout, os tres watchdogs, excecao - continua mostrando.
+
+2. **O bloco vai para o fim, depois de uma linha em branco e dentro de
+   `<blockquote>`:**
+
+```text
+Reiniciado.
+Motivo: Watchdog de hardware
+Versão: 2.2.4
+
+<blockquote>Rodou 4h 12m | heap 84k (mín 21k) | RSSI -67 dBm</blockquote>
+```
+
+**Por que nao "letra menor":** a Bot API do Telegram nao tem tamanho de fonte.
+A lista de tags suportadas em `parse_mode=HTML` e' fechada -
+`b`, `i`, `u`, `s`, `span class="tg-spoiler"`, `a`, `code`, `pre`, `blockquote`
+(e `blockquote expandable`) - e a documentacao diz que "only the tags mentioned
+above are currently supported". Nao existe `<small>`, `<font size>` nem
+`<span style>`. O `<blockquote>` e' o unico formato que a cliente desenha como
+texto secundario (recuado, com barra na lateral), que e' o efeito pedido. Se a
+preferencia for monoespaçado, trocar `blockquote` por `pre` nesta funcao resolve
+- o custo em bytes e' o mesmo (11 B de tag).
+
+**Custo:** o aviso de boot em reinicio inesperado vai de ~120 para ~150 B (as
+tags custam 27 B); em `/reboot` e `/ota` ele fica MENOR do que era antes do D21
+(so as tres linhas). Nada muda em RAM.
+**Teste:** `hosttest.cpp` e `check_logic.py` conferem o bloco ao final, a linha
+em branco, a ausencia do diagnostico em `/reboot` e `/ota` e a presenca nos
+watchdogs/brownout; o teste em Python tambem le `bootReasonIsExpected()` do
+header para garantir que so' esses dois codigos estao na lista.
+
+
+## D23 - "/ota force": instalar a release publicada mesmo igual ou anterior
+
+**Decisao:** o `/ota` continua instalando somente versao **estritamente
+posterior** a instalada. O novo argumento `force` dispensa essa comparacao e
+instala a release publicada mesmo sendo igual ou anterior - serve para
+reinstalar a imagem do GitHub (recuperar uma gravacao suspeita) e para voltar a
+uma versao anterior.
+
+```text
+/ota          -> so instala se a publicada for mais nova
+/ota force    -> instala a publicada (igual, anterior ou posterior)
+```
+
+**O que o force NAO afrouxa:** rascunho, pre-lancamento e tag com formato
+invalido (`2.2`, `v2.2.6-rc1`) continuam recusados; e todo o resto do caminho -
+asset `MoniRes.bin`, tamanho, SHA-256 publicado, particao de destino - e' o
+mesmo. O `force` muda UMA regra (a de aceitacao da tag), nao o caminho de
+gravacao.
+
+**Implementacao:**
+- `ota_version::shouldInstall(published, installed, force)` - regra pura, ao
+  lado de `isNewer()`, testada no host;
+- `github_ota::check(Release&, bool force)` e
+  `github_ota::attempt(bootMs, wifi, bool force)`: `fetchLatestRelease` passa a
+  usar `shouldInstall` em vez de `isNewer`;
+- `ota_marker::setRequest(bool force)` / `consumeRequest(bool *forceOut)`: o
+  modo forcado viaja para o boot seguinte numa segunda chave NVS (`reqf`),
+  sempre regravada junto com o pedido - um `/ota` normal depois de um
+  `/ota force` nao herda o force;
+- parser: `/ota` aceita **apenas** o argumento `force` (qualquer outro invalida
+  o comando), com `TgCommand::OtaForce` proprio;
+- respostas: `/ota force` responde `Instalação forçada: <tag>` e, se a consulta
+  recusar por rascunho/pre-lancamento, `Instalação forçada recusada: ...` - os
+  dois textos existem para o operador nunca confundir os dois comandos.
+
+**Custo:** `/h` passa de 458 para **498 B** de `TG_MESSAGE_MAX` (512) com a
+sub-linha `  /ota force - instala mesmo igual ou anterior`; duas funcoes novas
+de texto (~200 B de flash) e uma chave NVS extra de 1 byte. RAM: inalterada.
+**Teste:** `hosttest.cpp` cobre o parser (`/ota`, `/ota force`, `/OTA FORCE`,
+argumento invalido), a tabela de `shouldInstall` (igual/anterior/posterior e tag
+invalida com e sem force) e as duas mensagens; `check_logic.py` confere a
+sub-linha no `/h` e o novo tamanho.
+
+
+## D24 - Reinicio comandado nao gera diagnostico (nem no /status) + codigo cru do RTC
+
+**Decisao (duas partes):**
+
+1. **A regra de "reinicio esperado" vale para TODAS as superficies.** Em `/reboot`
+   e `/ota` nao aparece o bloco do aviso de boot (D22) **nem** a linha
+   `Reinícios: ...` do `/status`: o operador pediu o reinicio, e diagnostico de
+   execucao anterior ali e' ruido. A regra continua em um lugar so'
+   (`bootReasonIsExpected`, `include/boot_reason.h`) e agora e' aplicada por
+   `formatRebootLine()` alem de `buildBootMessage()`.
+
+2. **O bloco de diagnostico passou a mostrar o codigo CRU do registro de reset do
+   RTC**, por CPU, numa segunda linha dentro do mesmo `<blockquote>`:
+
+```text
+Reiniciado.
+Motivo: Watchdog de hardware
+Versão: 2.2.6
+
+▌Rodou 7h 25m | heap 144k (mín 122k) | RSSI -65 dBm
+▌RTC 16/16
+```
+
+**Por que:** `esp_reset_reason()` (que gera o `Motivo:`) colapsa causas
+diferentes no mesmo valor - os tres watchdogs caem em `ESP_RST_WDT` e um corte de
+energia pode sair como WDT. O registro do RTC distingue o que interessa:
+
+| RTC | significado |
+|-----|-------------|
+| 1 | `POWERON_RESET` - energizacao limpa |
+| 3 / 12 | `SW_RESET` / `SW_CPU_RESET` - reinicio por software |
+| 4 | `OWDT_RESET` - watchdog legado |
+| 7 / 8 | `TG0WDT_SYS_RESET` / `TG1WDT_SYS_RESET` - watchdog de timer |
+| 9 / 13 | `RTCWDT_SYS_RESET` / `RTCWDT_CPU_RESET` - watchdog do RTC |
+| 11 | `TGWDT_CPU_RESET` - watchdog de timer na CPU |
+| 14 | `EXT_CPU_RESET` - CPU1 reiniciada pela CPU0 (normal) |
+| **15** | **`RTCWDT_BROWN_OUT_RESET`** - a alimentacao caiu (queda de tensao) |
+| **16** | **`RTCWDT_RTC_RESET`** - watchdog do RTC (travamento, nao queda) |
+
+Na pratica: **15** confirma a hipotese de alimentacao (H1) e **16** aponta
+travamento com o rail estavel - a leitura do CPU0 e' a que vale. O CPU1 mostra 14
+quase sempre, porque e' reiniciada pela CPU0.
+
+**Implementacao:** `RomResetCodes` (`include/boot_reason.h`, campos `cpu0`/`cpu1`);
+`Telegram::begin()` le `esp_rom_get_reset_reason(0/1)` uma vez (`m_romReset`) e
+registra no serial (`TG: boot=<motivo> | reset RTC 15/14`); `buildBootMessage`
+recebe o par; `TelegramStatusData::romReset` alimenta a linha do `/status`.
+
+**Sem checkpoint** (primeiro boot depois de gravar a imagem) o bloco fica so' com
+a linha do RTC - o diagnostico nao desaparece.
+
+**Custo:** `/status` no pior caso 480 -> **494 B** de `TG_MESSAGE_MAX` (512);
+aviso de boot +1 linha (~14 B). RAM: 2 bytes no objeto do Telegram. Nenhum aviso
+novo de compilacao (o buffer de `Rodou` foi a 96 B para o `-Wformat-truncation`
+nao acusar o intervalo do RSSI).
+**Teste:** `hosttest.cpp` confere o bloco com `RTC 15/14`, o par sem RSSI, o caso
+sem checkpoint, a linha do `/status` com RTC e a ausencia dela em `/reboot` e
+`/ota`; `check_logic.py` mede o pior caso e repete os mesmos cenarios.
+
+
 ## Pendencias de medicao (nao decididas por suposicao)
 
 1. Atenuacao definitiva do ADC (D2). Curva de calibracao por mV: **implementada**

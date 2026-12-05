@@ -7,6 +7,7 @@
 
 #include "alerts.h"
 #include "boot_reason.h"
+#include "boot_record.h"
 #include "rate.h"
 
 // ---------------------------------------------------------------------------
@@ -61,15 +62,16 @@ enum class TgCommand : uint8_t {
   Warnings = 3,
   Reboot = 4,
   Ota = 5,
+  OtaForce = 6,
 };
 
 // Tamanho maximo de uma mensagem enviada (texto puro, antes do URL-encoding).
-// 480 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
-// comandos (~458 B, medido no teste de host) - e tambem o /status no pior caso
-// (391 B). Como o urlEncode() expande cada byte nao seguro em 3 (espaco -> %20),
-// o formulario em src/telegram.cpp (kFormCapacity) e' dimensionado para 3 x este
-// valor + o prefixo do chat_id.
-constexpr size_t TG_MESSAGE_MAX = 480;
+// 512 B cobre a MAIOR mensagem do firmware - o /help com a lista completa de
+// comandos (~458 B, medido no teste de host) e o /status no pior caso
+// (~483 B, ja com a linha de reinicios do D21). Como o urlEncode() expande cada
+// byte nao seguro em 3 (espaco -> %20), o formulario em src/telegram.cpp
+// (kFormCapacity) e' dimensionado para 3 x este valor + o prefixo do chat_id.
+constexpr size_t TG_MESSAGE_MAX = 512;
 
 // ---------------------------------------------------------------------------
 //  Comandos
@@ -158,9 +160,18 @@ inline TgCommand parseTgCommand(const char *text, char *out, size_t outSize) {
   if (tgMatchCommand(out, "/reboot")) {
     return tgArgsOf(out)[0] == '\0' ? TgCommand::Reboot : TgCommand::None;
   }
-  // /ota: mesma regra (sem abreviacao, sem argumentos).
+  // /ota: sem abreviacao. Aceita SO o argumento "force", que instala a release
+  // publicada mesmo igual ou anterior a instalada; qualquer outro argumento
+  // torna o comando invalido (nada de instalar por engano).
   if (tgMatchCommand(out, "/ota")) {
-    return tgArgsOf(out)[0] == '\0' ? TgCommand::Ota : TgCommand::None;
+    const char *args = tgArgsOf(out);
+    if (args[0] == '\0') {
+      return TgCommand::Ota;
+    }
+    if (strcmp(args, "force") == 0) {
+      return TgCommand::OtaForce;
+    }
+    return TgCommand::None;
   }
   return TgCommand::None;
 }
@@ -428,6 +439,16 @@ struct TelegramStatusData {
   bool hasLast30 = false;
   float last30MinL = 0.0f;
   float last30MaxL = 0.0f;
+
+  // Diagnostico de reinicios (include/boot_record.h). hasRebootInfo falso =
+  // sem dados (chamadores antigos, testes e simulacao): a linha nao aparece.
+  // Em reinicio comandado (/reboot, /ota) a linha tambem nao aparece - a regra
+  // fica em formatRebootLine (D22/D24).
+  bool hasRebootInfo = false;
+  uint32_t bootCount = 0;  // quantos boots ate este
+  uint8_t bootReason = 0;  // BOOT_REASON_*: por que a execucao anterior terminou
+  LastRun previousRun;     // checkpoint da execucao anterior (pode ser !valid)
+  RomResetCodes romReset;  // codigo cru do registro de reset do RTC (por CPU)
 };
 
 // Uma linha da tabela: rotulo a esquerda, valores a direita. Periodo sem dados
@@ -495,6 +516,53 @@ inline void formatWifiLine(const TelegramStatusData &data, char *out,
            static_cast<int>(data.wifiRssi));
 }
 
+// Heap em KB arredondado ("84k"), para as linhas de diagnostico. O valor cheio
+// (bytes) fica no log serial.
+inline void formatHeapK(uint32_t bytes, char *out, size_t outSize) {
+  snprintf(out, outSize, "%luk",
+           static_cast<unsigned long>((bytes + 512UL) / 1024UL));
+}
+
+// Linha de diagnostico de reinicios do /status:
+//   "Reinícios: 12 | último: Watchdog de tarefa, 4h 12m, heap 84k/21k | RTC 16/16"
+// Sem checkpoint da execucao anterior (primeiro boot apos gravar a imagem) a
+// linha mostra so o contador, a causa e o codigo do RTC. O RSSI NAO entra aqui:
+// a linha de rede acima ja mostra o sinal de agora.
+//
+// A linha NAO aparece em reinicio comandado (/reboot, /ota): o operador sabe o
+// que aconteceu e o diagnostico so poluiria - mesma regra do aviso de boot
+// (D22/D24).
+inline void formatRebootLine(const TelegramStatusData &data, char *out,
+                             size_t outSize) {
+  if (!data.hasRebootInfo || bootReasonIsExpected(data.bootReason)) {
+    out[0] = '\0';
+    return;
+  }
+
+  if (!data.previousRun.valid) {
+    snprintf(out, outSize,
+             TG_TEXT("Reinícios: %lu | último: %s | RTC %u/%u"),
+             static_cast<unsigned long>(data.bootCount),
+             bootReasonDescription(data.bootReason),
+             static_cast<unsigned>(data.romReset.cpu0),
+             static_cast<unsigned>(data.romReset.cpu1));
+    return;
+  }
+
+  char uptime[32];
+  char heap[12];
+  char minHeap[12];
+  formatUptime(data.previousRun.uptimeS, uptime, sizeof(uptime));
+  formatHeapK(data.previousRun.freeHeap, heap, sizeof(heap));
+  formatHeapK(data.previousRun.minFreeHeap, minHeap, sizeof(minHeap));
+  snprintf(out, outSize,
+           TG_TEXT("Reinícios: %lu | último: %s, %s, heap %s/%s | RTC %u/%u"),
+           static_cast<unsigned long>(data.bootCount),
+           bootReasonDescription(data.bootReason), uptime, heap, minHeap,
+           static_cast<unsigned>(data.romReset.cpu0),
+           static_cast<unsigned>(data.romReset.cpu1));
+}
+
 // Mensagem do /status: o estado de AGORA (mesmo padrao das mensagens de alerta:
 // emblema, linha em branco, litros em digitos-emoji, linha em branco), a taxa
 // recente, a tabela de minimos e maximos, a REDE WI-FI (SSID e RSSI), a versao e
@@ -514,6 +582,16 @@ inline void buildStatusMessage(const TelegramStatusData &data,
   char wifi[80];
   formatWifiLine(data, wifi, sizeof(wifi));
 
+  // Diagnostico de reinicios: entra como ULTIMA linha e so quando ha dados (o
+  // sufixo ja leva a quebra de linha, para nao deixar linha vazia sobrando).
+  char reboot[128];
+  reboot[0] = '\0';
+  if (data.hasRebootInfo) {
+    char rebootLine[112];
+    formatRebootLine(data, rebootLine, sizeof(rebootLine));
+    snprintf(reboot, sizeof(reboot), "\n%s", rebootLine);
+  }
+
   if (!data.hasLevel) {
     snprintf(out, outSize,
              TG_TEXT("Volume atual: sem leitura\n"
@@ -523,8 +601,8 @@ inline void buildStatusMessage(const TelegramStatusData &data,
                      "%s\n"
                      "%s\n"
                      "Versão: %s\n"
-                     "Uptime: %s"),
-             rateText, table, wifi, version, uptime);
+                     "Uptime: %s%s"),
+             rateText, table, wifi, version, uptime, reboot);
     return;
   }
 
@@ -540,9 +618,9 @@ inline void buildStatusMessage(const TelegramStatusData &data,
                    "%s\n"
                    "%s\n"
                    "Versão: %s\n"
-                   "Uptime: %s"),
+                   "Uptime: %s%s"),
            alertLevelBadge(data.level), liters, rateText, table, wifi, version,
-           uptime);
+           uptime, reboot);
 }
 
 // Mensagem do /help: todos os comandos que existem no firmware, na mesma ordem
@@ -553,7 +631,8 @@ inline void buildHelpMessage(char *out, size_t outSize) {
                    "/help ou /h - lista de comandos disponíveis\n"
                    "/status ou /s - situação atual do reservatório\n"
                    "/reboot - reinicia o dispositivo\n"
-                   "/ota - verifica e instala nova versão (se disponível)\n"
+                   "/ota - instala a versão publicada, se mais nova\n"
+                   "  /ota force - instala mesmo igual ou anterior\n"
                    "/warnings ou /w - limites e alertas de nível\n"
                    "  /w [a] [c] [m] - aplica limites percentuais de atenção, crítico e margem de retorno\n"
                    "    [a] = atenção (1 a 100)\n"
@@ -619,6 +698,28 @@ inline void buildOtaFoundMessage(const char *publishedTag, const char *version,
            publishedTag, version, static_cast<unsigned long>(bytes));
 }
 
+// /ota force aceito: a versao publicada sera instalada mesmo sendo igual ou
+// anterior a instalada. O texto deixa isso explicito - e' a diferenca entre os
+// dois comandos.
+inline void buildOtaForcedMessage(const char *publishedTag, const char *version,
+                                  uint32_t bytes, char *out, size_t outSize) {
+  snprintf(out, outSize,
+           TG_TEXT("Instalação forçada: %s\n"
+                   "Instalada: %s\n"
+                   "Imagem: %lu B\n"
+                   "Reiniciando para instalar."),
+           publishedTag, version, static_cast<unsigned long>(bytes));
+}
+
+// /ota force recusado na consulta: a unica recusa que o force NAO derruba e' a
+// release ser rascunho ou pre-lancamento (nao publicada de fato).
+inline void buildOtaForceRefusedMessage(char *out, size_t outSize) {
+  snprintf(out, outSize,
+           TG_TEXT("Instalação forçada recusada: a release publicada é rascunho "
+                   "ou pré-lançamento.\n"
+                   "O dispositivo continua em operação."));
+}
+
 // A consulta ao GitHub nao pode ser concluida: nada e alterado e o dispositivo
 // continua em operacao.
 inline void buildOtaCheckFailedMessage(const char *reason, char *out,
@@ -640,11 +741,14 @@ inline void buildOtaAbortMessage(char *out, size_t outSize) {
 // ---------------------------------------------------------------------------
 //  Aviso de boot
 // ---------------------------------------------------------------------------
-// Tres linhas fixas, SEM volume:
+// Tres linhas fixas, SEM volume, mais o diagnostico da execucao anterior quando
+// ele faz sentido:
 //
 //   Reiniciado.
-//   Motivo: Energização
+//   Motivo: Watchdog de hardware
 //   Versão: 1.0.0
+//
+//   <blockquote>Rodou 4h 12m | heap 84k (mín 21k) | RSSI -67 dBm</blockquote>
 //
 // O texto usa acentuacao (UTF-8) como todas as mensagens do MoniRes; o motivo
 // vem da tabela unica de include/boot_reason.h.
@@ -656,18 +760,71 @@ inline void buildOtaAbortMessage(char *out, size_t outSize) {
 // AGORA e' o do /status, que responde com a janela do filtro cheia; as mensagens
 // de alerta trazem o volume do instante da transicao.
 //
+// Bloco de diagnostico (D21/D22/D24):
+//  - so aparece em reinicio NAO esperado. Em /reboot e /ota (bootReasonIsExpected)
+//    o operador ja sabe o que aconteceu e a informacao so poluiria o aviso;
+//  - vem ao FINAL, depois de uma linha em branco, dentro de <blockquote>: a Bot
+//    API do Telegram nao tem tamanho de fonte (so b/i/u/s/spoiler/a/code/pre/
+//    blockquote), entao o bloco recuado com barra e' o que existe de mais
+//    parecido com "letra miuda"/nota de rodape num mensagem de bot. Trocar por
+//    <pre> (monoespaçado) e' uma palavra nesta funcao;
+//  - a segunda linha do bloco traz o codigo CRU do registro de reset do RTC
+//    ("RTC 15/14"), que separa queda de tensao (15) de watchdog do RTC (16) e de
+//    power-on (1) - o esp_reset_reason() usado no "Motivo:" colapsa esses casos
+//    (tabela completa em include/boot_reason.h);
+//  - sem checkpoint (primeiro boot depois de gravar a imagem) o bloco fica so
+//    com a linha do RTC.
+//
 // `note` (opcional) entra como linha extra logo depois de "Versão:". O /ota usa
 // essa linha quando a verificacao rodou e nao instalou nada, para o operador nao
-// confundir a tentativa com um reinicio comum. Vazia ou nullptr = tres linhas.
-inline void buildBootMessage(uint8_t bootReason, const char *version, char *out,
-                             size_t outSize, const char *note = nullptr) {
+// confundir a tentativa com um reinicio comum. Vazia ou nullptr = sem nota.
+inline void buildBootMessage(uint8_t bootReason, const char *version,
+                             const LastRun &previousRun, RomResetCodes romReset,
+                             char *out, size_t outSize,
+                             const char *note = nullptr) {
   const bool hasNote = note != nullptr && note[0] != '\0';
+
+  char ran[96];
+  ran[0] = '\0';
+  if (previousRun.valid) {
+    char uptime[32];
+    char heap[12];
+    char minHeap[12];
+    formatUptime(previousRun.uptimeS, uptime, sizeof(uptime));
+    formatHeapK(previousRun.freeHeap, heap, sizeof(heap));
+    formatHeapK(previousRun.minFreeHeap, minHeap, sizeof(minHeap));
+    if (previousRun.rssi < 0) {
+      snprintf(ran, sizeof(ran),
+               TG_TEXT("Rodou %s | heap %s (mín %s) | RSSI %d dBm"), uptime,
+               heap, minHeap, static_cast<int>(previousRun.rssi));
+    } else {
+      snprintf(ran, sizeof(ran), TG_TEXT("Rodou %s | heap %s (mín %s)"), uptime,
+               heap, minHeap);
+    }
+  }
+
+  char detail[160];
+  detail[0] = '\0';
+  if (!bootReasonIsExpected(bootReason)) {
+    if (ran[0] != '\0') {
+      snprintf(detail, sizeof(detail),
+               TG_TEXT("\n\n<blockquote>%s\nRTC %u/%u</blockquote>"), ran,
+               static_cast<unsigned>(romReset.cpu0),
+               static_cast<unsigned>(romReset.cpu1));
+    } else {
+      snprintf(detail, sizeof(detail),
+               TG_TEXT("\n\n<blockquote>RTC %u/%u</blockquote>"),
+               static_cast<unsigned>(romReset.cpu0),
+               static_cast<unsigned>(romReset.cpu1));
+    }
+  }
+
   snprintf(out, outSize,
            TG_TEXT("Reiniciado.\n"
                    "Motivo: %s\n"
-                   "Versão: %s%s%s"),
+                   "Versão: %s%s%s%s"),
            bootReasonDescription(bootReason), version, hasNote ? "\n" : "",
-           hasNote ? note : "");
+           hasNote ? note : "", detail);
 }
 
 // ---------------------------------------------------------------------------

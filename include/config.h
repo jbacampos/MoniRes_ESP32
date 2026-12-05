@@ -87,7 +87,10 @@ static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
 // dispositivo reinstalar a mesma imagem em todo /ota.
 // constexpr char FIRMWARE_VERSION[] = "2.2.1"; // OTA e recalibração do sensor
 // constexpr char FIRMWARE_VERSION[] = "2.2.2"; // Altera saída de comandos
-constexpr char FIRMWARE_VERSION[] = "2.2.4"; // Unifica mensagens, usando sempre "versão" e não "firmware"
+// constexpr char FIRMWARE_VERSION[] = "2.2.4"; // Unifica mensagens, usando sempre "versão" e não "firmware"
+// constexpr char FIRMWARE_VERSION[] = "2.2.5"; // Melhora mensagens de boot
+// constexpr char FIRMWARE_VERSION[] = "2.2.6"; // acerta o debug no boot
+constexpr char FIRMWARE_VERSION[] = "2.3.0"; // /ota force
 
 // ---------------------------------------------------------------------------
 //  Hardware (ESP32 DevKit V1 30 pinos / WROOM-32)
@@ -336,6 +339,22 @@ static_assert(HIST_SNAPSHOT_INTERVAL_MS > HIST_SAMPLE_INTERVAL_MS,
 static_assert(HIST_COMPLETE_RATIO > 0.0f && HIST_COMPLETE_RATIO <= 1.0f,
               "HIST_COMPLETE_RATIO deve estar em (0, 1]");
 static_assert(HIST_MIN_FREE_BLOCKS > 0, "HIST_MIN_FREE_BLOCKS deve ser positivo");
+
+// ---------------------------------------------------------------------------
+//  Registro de reinicios (include/boot_record.h)
+//
+//  O checkpoint guarda uptime, heap livre/minimo e RSSI da execucao em
+//  andamento, para que o proximo boot informe quanto tempo o aparelho rodou
+//  antes de reiniciar. Cinco minutos alinham com o snapshot do historico; cada
+//  gravacao e' um commit de ~20 B na NVS (288 por dia), muito abaixo do limite
+//  de desgaste da flash - o LittleFS custaria 4 KiB por gravacao.
+// ---------------------------------------------------------------------------
+constexpr uint32_t BOOT_RECORD_CHECKPOINT_MS = 300000UL;  // 5 min
+
+static_assert(BOOT_RECORD_CHECKPOINT_MS >= 60000UL,
+              "checkpoint mais frequente que 1 min desgasta a NVS sem ganho");
+static_assert(BOOT_RECORD_CHECKPOINT_MS <= 1800000UL,
+              "checkpoint mais raro que 30 min perde resolucao do uptime anterior");
 
 
 // Politica de publicacao:

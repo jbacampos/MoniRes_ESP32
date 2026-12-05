@@ -281,9 +281,10 @@ bool waitForNetwork(uint32_t bootMs, WiFiManager &wifi) {
   return false;
 }
 
-// Consulta a ultima release. OK = publicada, valida, mais nova e com o asset
-// esperado; `info` fica preenchida apenas nesse caso.
-github_ota::Result fetchLatestRelease(ReleaseInfo &info) {
+// Consulta a ultima release. OK = publicada, valida, aceitavel (mais nova, ou
+// qualquer versao valida quando `force`) e com o asset esperado; `info` fica
+// preenchida apenas nesse caso.
+github_ota::Result fetchLatestRelease(ReleaseInfo &info, bool force) {
   HttpGetResult response;
   if (!httpGetFollow(GITHUB_OTA_RELEASE_API, "application/vnd.github+json",
                      response)) {
@@ -348,9 +349,11 @@ github_ota::Result fetchLatestRelease(ReleaseInfo &info) {
   if (draft || prerelease) {
     return github_ota::Result::NOT_NEWER;
   }
-  if (!ota_version::isNewer(tag, FIRMWARE_VERSION)) {
-    logLine("versao publicada nao e posterior a instalada (%s)",
-            FIRMWARE_VERSION);
+  // force (/ota force) dispensa a comparacao de versao, mas nunca a validacao do
+  // formato da tag: "2.2" ou "v2.2.0-rc1" continuam fora.
+  if (!ota_version::shouldInstall(tag, FIRMWARE_VERSION, force)) {
+    logLine("versao publicada recusada (%s%s, instalado=%s)", tag,
+            force ? ", force" : "", FIRMWARE_VERSION);
     return github_ota::Result::NOT_NEWER;
   }
   strncpy(info.tag, tag, sizeof(info.tag) - 1);
@@ -520,28 +523,31 @@ github_ota::Result downloadAndInstall(const ReleaseInfo &info) {
 }
 
 }  // namespace
-github_ota::Result github_ota::check(Release &out) {
-  logLine("consulta de versao (instalado=%s)", FIRMWARE_VERSION);
+github_ota::Result github_ota::check(Release &out, bool force) {
+  logLine("consulta de versao (instalado=%s%s)", FIRMWARE_VERSION,
+          force ? ", force" : "");
   if (WiFi.status() != WL_CONNECTED || !device_clock::synced()) {
     logLine("Wi-Fi/NTP ainda nao prontos; consulta nao realizada");
     return Result::NO_NETWORK;
   }
-  const Result fetched = fetchLatestRelease(out);
+  const Result fetched = fetchLatestRelease(out, force);
   if (fetched == Result::OK) {
-    logLine("ha versao posterior: %s (%lu B)", out.tag,
+    logLine("release aceita: %s (%lu B)", out.tag,
             static_cast<unsigned long>(out.assetSize));
   }
   return fetched;
 }
 
-github_ota::Result github_ota::attempt(uint32_t bootMs, WiFiManager &wifi) {
-  logLine("verificacao solicitada (instalado=%s)", FIRMWARE_VERSION);
+github_ota::Result github_ota::attempt(uint32_t bootMs, WiFiManager &wifi,
+                                       bool force) {
+  logLine("verificacao solicitada (instalado=%s%s)", FIRMWARE_VERSION,
+          force ? ", force" : "");
   if (!waitForNetwork(bootMs, wifi)) {
     return Result::NO_NETWORK;
   }
 
   ReleaseInfo info;
-  const Result fetched = fetchLatestRelease(info);
+  const Result fetched = fetchLatestRelease(info, force);
   if (fetched != Result::OK) {
     return fetched;
   }

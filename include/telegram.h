@@ -62,6 +62,12 @@ struct TelegramContext {
   const char *wifiSsid = nullptr;
   int16_t wifiRssi = 0;
 
+  // Diagnostico de reinicios (include/boot_record.h): contador deste boot e o
+  // checkpoint da execucao anterior. previousRun pode ser nullptr, e o proprio
+  // struct tem valid=false no primeiro boot depois de gravar a imagem.
+  uint32_t bootCount = 0;
+  const LastRun *previousRun = nullptr;
+
   // Fonte unica dos agregados usados pelo /status.
   const History *history = nullptr;
 
@@ -108,7 +114,9 @@ class Telegram {
 
   // /ota: offset persistido -> marcador NVS -> confirmacao -> ESP.restart().
   // Mesma regra: falha em qualquer etapa cancela o pedido sem reiniciar.
-  void handleOta(int64_t chatId);
+  // `force` (/ota force) viaja no marcador ate o boot seguinte e dispensa a
+  // comparacao de versao: instala a release publicada mesmo igual ou anterior.
+  void handleOta(int64_t chatId, bool force);
   void rejectOta(int64_t chatId, const char *reason);
 
   // Resposta informativa do /ota (sem reiniciar): reusa o caminho de envio, mas
@@ -119,10 +127,11 @@ class Telegram {
   bool loadUpdateOffset();
   bool persistUpdateOffset(int64_t nextOffset);
 
-  // Aviso de boot (Reiniciado. / Motivo / Versão): usa o mesmo caminho de envio
-  // das respostas de comando. Nao depende do contexto - o volume de agora e'
-  // papel do /status, que responde com a janela do filtro cheia.
-  void sendBootNotice(uint32_t nowMs);
+  // Aviso de boot (Reiniciado. / Motivo / Versão + o diagnostico da execucao
+  // anterior, quando houver checkpoint): usa o mesmo caminho de envio das
+  // respostas de comando. Recebe SO o checkpoint da execucao anterior - o
+  // volume de agora continua sendo papel do /status (D17).
+  void sendBootNotice(uint32_t nowMs, const LastRun *previousRun);
 
   // Entrega no maximo um alerta pendente por consulta. O alerta so e confirmado
   // depois que o envio ao Telegram for confirmado.
@@ -150,6 +159,12 @@ class Telegram {
 
   // Motivo do boot, classificado uma vez durante begin().
   uint8_t m_bootReason = 0;
+
+  // Codigo CRU do registro de reset do RTC (por CPU), lido uma vez em begin().
+  // Vai no bloco de diagnostico do aviso de boot e na linha do /status: separa
+  // queda de tensao (15) de watchdog do RTC (16), que o motivo classificado nao
+  // distingue (ver include/boot_reason.h).
+  RomResetCodes m_romReset;
 
   // Linha extra do aviso de boot quando a verificacao OTA do boot nao instalou
   // (texto pronto, montado por setOtaFailure()).

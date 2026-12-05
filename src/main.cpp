@@ -33,6 +33,7 @@
 #include "thingsboard_manager.h"
 #include "history.h"
 #include "alert_monitor.h"
+#include "boot_record.h"
 #include "rate.h"
 #include "telegram.h"
 #include "github_ota.h"
@@ -58,6 +59,12 @@ float g_filteredLiters = 0.0f;
 bool g_hasSample = false;
 uint32_t g_lastSampleMs = 0;
 uint32_t g_lastDiagnosticMs = 0;
+
+// Diagnostico de reinicios (include/boot_record.h): contador deste boot, estado
+// da execucao anterior (checkpoint em NVS) e instante do proximo checkpoint.
+LastRun g_previousRun;
+uint32_t g_bootCount = 0;
+uint32_t g_lastCheckpointMs = 0;
 
 void sampleAndProcess(uint32_t nowMs) {
   const uint16_t adc = sensor::read(nowMs);
@@ -187,6 +194,20 @@ void printStartup() {
   Serial.print(static_cast<double>(volume::kMaxOperationalLiters), 1);
   Serial.println(" L (limite operacional)");
 
+  // Registro de reinicios (NVS): sem esta linha, um reinicio isolado so seria
+  // visivel pelo Telegram.
+  Serial.printf("Boot #%lu", static_cast<unsigned long>(g_bootCount));
+  if (g_previousRun.valid) {
+    Serial.printf(" | execucao anterior: %lu s | heap %lu/%lu B | rssi %d dBm",
+                  static_cast<unsigned long>(g_previousRun.uptimeS),
+                  static_cast<unsigned long>(g_previousRun.freeHeap),
+                  static_cast<unsigned long>(g_previousRun.minFreeHeap),
+                  static_cast<int>(g_previousRun.rssi));
+  } else {
+    Serial.print(" | sem checkpoint da execucao anterior");
+  }
+  Serial.println();
+
   Serial.println("Contrato de hardware: OK");
 }
 
@@ -195,9 +216,17 @@ void printStartup() {
 void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(100);
+
+  // Diagnostico de reinicios: le o checkpoint da execucao anterior e grava o
+  // contador deste boot. Vem ANTES de tudo para o log e o aviso do Telegram
+  // nascerem com a informacao.
+  boot_record::begin(ESP.getFreeHeap(), ESP.getMinFreeHeap(), g_previousRun,
+                     g_bootCount);
+
   printStartup();
 
   const uint32_t now = millis();
+  g_lastCheckpointMs = now;
 
   // O uptime passa a ser acumulado a partir daqui.
   g_uptime.begin(now);
@@ -221,10 +250,13 @@ void setup() {
   // B5.2 - verificacao OTA pedida pelo /ota, ANTES dos servicos de aplicacao
   // (ThingsBoard, History, AlertMonitor e Telegram). O marcador ja foi
   // consumido aqui: uma falha nao se repete no proximo boot, e o firmware
-  // atual continua funcionando.
-  if (ota_marker::consumeRequest()) {
-    Serial.println("OTA: pedido pendente; iniciando verificacao");
-    const github_ota::Result otaResult = github_ota::attempt(now, g_wifi);
+  // atual continua funcionando. `otaForce` vem do /ota force: instala a release
+  // publicada mesmo igual ou anterior a instalada.
+  bool otaForce = false;
+  if (ota_marker::consumeRequest(&otaForce)) {
+    Serial.printf("OTA: pedido pendente%s; iniciando verificacao\n",
+                  otaForce ? " (forcado)" : "");
+    const github_ota::Result otaResult = github_ota::attempt(now, g_wifi, otaForce);
     // attempt() so retorna quando NAO instalou: em sucesso ele reinicia a placa.
     Serial.printf("OTA: FALHOU (%s); seguindo boot normal\n",
                   github_ota::resultText(otaResult));
@@ -262,6 +294,16 @@ void loop() {
 
   g_wifi.update(now);
   device_clock::update(now, g_wifi.connected());
+
+  // Checkpoint do registro de reinicios (include/boot_record.h): guarda o
+  // uptime, o heap e o RSSI da execucao ATUAL para o proximo boot relatar
+  // quanto tempo ela durou e como estava a saude por ultimo.
+  if ((now - g_lastCheckpointMs) >= BOOT_RECORD_CHECKPOINT_MS) {
+    g_lastCheckpointMs = now;
+    boot_record::checkpoint(
+        g_uptime.seconds(), ESP.getFreeHeap(), ESP.getMinFreeHeap(),
+        g_wifi.connected() ? static_cast<int16_t>(g_wifi.rssi()) : 0);
+  }
 
   // Aquisicao do sensor a cada SAMPLE_INTERVAL_MS.
   if ((now - g_lastSampleMs) >= SAMPLE_INTERVAL_MS) {
@@ -302,6 +344,10 @@ void loop() {
   // /status mostra "sem conexão") e o RSSI so tem significado conectado.
   telegramContext.wifiSsid = g_wifi.ssid();
   telegramContext.wifiRssi = static_cast<int16_t>(g_wifi.rssi());
+  // Diagnostico de reinicios: contador deste boot e o checkpoint da execucao
+  // anterior (usado no aviso de boot e no /status).
+  telegramContext.bootCount = g_bootCount;
+  telegramContext.previousRun = &g_previousRun;
   g_telegram.update(now, telegramContext);
 
   // Diagnostico em frequencia propria.

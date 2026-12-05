@@ -22,11 +22,13 @@
 // ============================================================================
 namespace ota_marker {
 
-// Grava request=1. false quando a NVS nao esta disponivel.
-bool setRequest();
+// Grava request=1 (e o modo forcado, quando `force`). false quando a NVS nao
+// esta disponivel.
+bool setRequest(bool force = false);
 
-// Le e apaga request. true somente se estava marcado.
-bool consumeRequest();
+// Le e apaga request. true somente se estava marcado; *forceOut (opcional)
+// recebe o modo forcado gravado pelo /ota force - zerado quando nao ha pedido.
+bool consumeRequest(bool *forceOut = nullptr);
 
 // Apaga request sem efeito colateral (usado quando a confirmacao do /ota nao
 // pode ser enviada e o dispositivo NAO reinicia).

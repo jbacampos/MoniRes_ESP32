@@ -13,6 +13,7 @@ namespace {
 
 constexpr char kNamespace[] = "monota";
 constexpr char kRequestKey[] = "req";
+constexpr char kRequestForceKey[] = "reqf";
 constexpr char kAppliedKey[] = "applied";
 
 bool writeFlag(const char *key) {
@@ -52,9 +53,42 @@ void removeFlag(const char *key) {
 
 }  // namespace
 
-bool ota_marker::setRequest() { return writeFlag(kRequestKey); }
+bool ota_marker::setRequest(bool force) {
+  Preferences prefs;
+  if (!prefs.begin(kNamespace, false)) {
+    Serial.println("OTA: NVS indisponivel; marcador nao gravado.");
+    return false;
+  }
+  const size_t written = prefs.putUChar(kRequestKey, 1);
+  // O modo forcado so existe junto com o pedido: sempre regravado, para um
+  // /ota normal depois de um /ota force nao herdar o force.
+  prefs.putUChar(kRequestForceKey, force ? 1 : 0);
+  prefs.end();
+  return written == sizeof(uint8_t);
+}
 
-bool ota_marker::consumeRequest() { return takeFlag(kRequestKey); }
+bool ota_marker::consumeRequest(bool *forceOut) {
+  if (forceOut != nullptr) {
+    *forceOut = false;
+  }
+
+  Preferences prefs;
+  if (!prefs.begin(kNamespace, false)) {
+    return false;
+  }
+  const uint8_t value = prefs.getUChar(kRequestKey, 0);
+  const uint8_t forced = prefs.getUChar(kRequestForceKey, 0);
+  if (value != 0) {
+    prefs.remove(kRequestKey);
+    prefs.remove(kRequestForceKey);
+  }
+  prefs.end();
+
+  if (value != 0 && forceOut != nullptr) {
+    *forceOut = forced != 0;
+  }
+  return value != 0;
+}
 
 void ota_marker::clearRequest() { removeFlag(kRequestKey); }
 
