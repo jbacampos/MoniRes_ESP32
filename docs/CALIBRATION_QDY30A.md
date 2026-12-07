@@ -2,7 +2,7 @@
 
 **Status: IMPLEMENTADO** (2026-12-03). A conversao antiga (ADC -> tensao -> mm do
 sensor -> offset 50 mm -> ganho 1,05 -> 41,52 L/mm) foi substituida pela curva
-`volume::litersFromMilliVolts()`, com limite operacional de 40.000 L.
+`volume::litersFromMilliVolts()`, com limite operacional de 30.000 L (D28).
 
 As secoes 1 a 4 preservam a analise que motivou a mudanca e explicam de onde
 saem as tensoes da tabela. As secoes 5 a 7 registram os dados adotados, o codigo
@@ -130,8 +130,9 @@ tem 41.520 L = 35,6 % dessa referencia - ou seja, **o nivel nunca saia de
 RISCO/CRITICO**.
 
 A curva nova resolve isso sem tocar na logica dos alertas: a referencia de 100 %
-passou a ser o limite operacional (`volume::kMaxOperationalLiters`, 40.000 L), com
-limiares de 24.000 L (atencao) e 12.000 L (critico).
+passou a ser o limite operacional (`volume::kMaxOperationalLiters`). Com o teto
+provisorio de 40.000 L os limiares ficaram em 24.000 L (atencao) e 12.000 L
+(critico); com o teto definitivo de 30.000 L (D28) ficam em 18.000 L e 9.000 L.
 
 ---
 
@@ -153,7 +154,7 @@ limiares de 24.000 L (atencao) e 12.000 L (critico).
 | 900 | 975,55 | 37.368 |
 | 1.000 | 1.092,52 | 41.520 (topo da curva) |
 
-O limite operacional de 40.000 L e' aplicado DEPOIS da interpolacao: a tabela
+O limite operacional de 30.000 L (D28) e' aplicado DEPOIS da interpolacao: a tabela
 continua terminando em 41.520 L, como o pedido exige.
 
 ### 5.2 Conferencia na bancada (opcional - nao e' mais bloqueante)
@@ -210,7 +211,7 @@ pressao e deriva com a temperatura).
   faixa para estender a curva se o tubo permitir.
 * Acima de 1000 mm **nao existe calibracao** e a curva nao extrapola: acima de
   1092,52 mV o valor fica no topo da tabela (41.520 L) e, na pratica, no teto
-  operacional de 40.000 L (que entra em vigor em ~1049,7 mV).
+  operacional de 30.000 L (que entra em vigor em ~785,8 mV, ~722 mm).
 
 ---
 
@@ -221,11 +222,11 @@ pressao e deriva com a temperatura).
 
 | Arquivo | O que mudou |
 |---|---|
-| `include/volume.h` | curva `kCalPoints` (11 pontos), `kMaxOperationalLiters` (40.000 L), `CalPoint`, `litersForMilliVolts()`, `litersFromMilliVolts()`, `milliVoltsForLiters()`, `milliVoltsFromAdc()`, `compute(adc, mV)` |
+| `include/volume.h` | curva `kCalPoints` (11 pontos), `kMaxOperationalLiters` (30.000 L), `CalPoint`, `litersForMilliVolts()`, `litersFromMilliVolts()`, `milliVoltsForLiters()`, `milliVoltsFromAdc()`, `compute(adc, mV)` |
 | `src/volume.cpp` | interpolacao linear por trechos, saturacao nas extremidades, teto operacional e inverso da curva |
 | `src/main.cpp` | conversao no ponto central (`sampleAndProcess`), diagnostico e log de boot da nova calibracao |
 | `include/alerts.h` | referencia de 100% = `volume::kMaxOperationalLiters` (comentarios e `maxReferenceLiters()`) |
-| `include/config.h` | limites de alerta documentados sobre 40.000 L, `static_assert` do teto e faixa dos cenarios do simulador (0..1000 mm) |
+| `include/config.h` | limites de alerta documentados sobre 30.000 L, `static_assert` do teto e faixa dos cenarios do simulador (0..1000 mm) |
 | `tools/host_test/hosttest.cpp` | testes da curva, do teto, do inverso, da simulacao e dos alertas |
 | `tools/host_test/check_logic.py` | espelho numerico dos mesmos vetores, lendo os headers reais |
 
@@ -250,10 +251,10 @@ O volume sai daqui ja corrigido e filtrado, e segue para display, ThingsBoard,
 fila offline, historico, taxa, alertas e Telegram. Nenhum consumidor aplica
 segunda correcao.
 
-### 6.3 Como o teto de 40.000 L e' aplicado
+### 6.3 Como o teto de 30.000 L e' aplicado
 
 ```cpp
-constexpr float kMaxOperationalLiters = 40000.0f;   // volume.h - UNICA definicao
+constexpr float kMaxOperationalLiters = 30000.0f;   // volume.h - UNICA definicao
 
 float litersFromMilliVolts(float milliVolts) {
   const float liters = litersForMilliVolts(milliVolts);
@@ -263,18 +264,18 @@ float litersFromMilliVolts(float milliVolts) {
 
 `litersForMilliVolts()` e' a curva pura (termina em 1.092,52 mV = 41.520 L);
 `litersFromMilliVolts()` e' o valor operacional. O teto entra em vigor em
-~1049,7 mV (963 mm). Como o limite e a referencia de alerta sao a MESMA
+~785,8 mV (722 mm). Como o limite e a referencia de alerta sao a MESMA
 constante, os dois nao podem divergir.
 
 ### 6.4 Percentuais dos alertas
 
 `alerts::maxReferenceLiters()` devolve `volume::kMaxOperationalLiters`
-(40.000 L), e `litersForPct()` continua sendo `referencia * pct / 100`:
+(30.000 L), e `litersForPct()` continua sendo `referencia * pct / 100`:
 
 | Percentual | Litros | Recuperacao (+5 p.p.) |
 |---:|---:|---:|
-| Atencao 60% | 24.000 L | 26.000 L (65%) |
-| Critico 30% | 12.000 L | 14.000 L (35%) |
+| Atencao 60% | 18.000 L | 19.500 L (65%) |
+| Critico 30% | 9.000 L | 10.500 L (35%) |
 
 Os percentuais seguem sendo a unica coisa persistida (registro `WCFG` de 32 B,
 inalterado): nenhum limite em litros e' gravado, e ao trocar o teto os litros
@@ -297,10 +298,10 @@ tensao saturada e volume preso no teto.
 
 `tools/host_test/check_logic.py` (executado com o Python do PlatformIO - nao ha
 outro nesta maquina): **TODOS OS TESTES PASSARAM (0 falha(s))**. Cobre os 11
-pontos, a interpolacao, as duas extremidades, o teto de 40.000 L, o inverso usado
-pelo simulador, os limiares de alerta (24.000/12.000 L), a preservacao dos
+pontos, a interpolacao, as duas extremidades, o teto de 30.000 L, o inverso usado
+pelo simulador, os limiares de alerta (18.000/9.000 L), a preservacao dos
 percentuais no registro `WCFG` e os cenarios (CYCLE com os quatro avisos em
-57/95/152/191 s; OSCILLATING cruzando so a atencao).
+76/105/141/170 s; OSCILLATING cruzando so a atencao).
 
 `tools/host_test/hosttest.cpp` foi atualizado com os mesmos vetores, mas **nao
 pode ser compilado para o host nesta maquina**: ha clang++ sem biblioteca padrao
@@ -321,8 +322,10 @@ entrega para os numeros de RAM/Flash).
    ensaio; a confirmacao por multimetro fica pendente.
 2. **Faixa 0..100 mm**: 1 contagem do ADC vale ~1.780 L nesse trecho. O filtro de
    50 amostras suaviza, mas a resolucao fisica e' baixa.
-3. **Acima de 1000 mm nao ha calibracao**: a curva nao extrapola e o volume fica
-   no teto (40.000 L). Acima de ~963 mm o firmware deixa de distinguir o nivel.
-4. **Teto provisorio**: 40.000 L < 41.520 L do topo da curva; revisar com o
-   historico real do reservatorio (`kMaxOperationalLiters`, um unico ponto).
+3. **Acima de ~722 mm o volume fica no teto**: a curva nao extrapola e, com o teto
+   em 30.000 L, a faixa 722..1000 mm (ate 41.520 L) nao pode ser distinguida. Nao
+   afeta a operacao enquanto o reservatorio nao passar de 30.000 L.
+4. **Teto DEFINIDO** em 2026-12-07: 30.000 L, o volume maximo do reservatorio
+   (D28), abaixo dos 41.520 L do topo da curva (`kMaxOperationalLiters`, um
+   unico ponto).
 

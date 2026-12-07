@@ -757,10 +757,16 @@ def main():
 
     check(abs(liters_from_mv(1092.52) - MAX_OPERATIONAL_LITERS) < 0.01
           and abs(liters_from_mv(3300.0) - MAX_OPERATIONAL_LITERS) < 0.01,
-          'limite operacional de %.0f L aplicado sobre a curva' % MAX_OPERATIONAL_LITERS)
-    check(liters_from_mv(1049.0) < MAX_OPERATIONAL_LITERS
-          and liters_from_mv(1051.0) == MAX_OPERATIONAL_LITERS,
-          'o teto entra em vigor em ~1049,7 mV')
+          'limite operacional de %.0f L aplicado sobre a curva'
+          % MAX_OPERATIONAL_LITERS)
+    check(abs(MAX_OPERATIONAL_LITERS - 30000.0) < 1e-3,
+          'teto operacional lido de volume.h: %.0f L (volume maximo do reservatorio)'
+          % MAX_OPERATIONAL_LITERS)
+    cap_mv = mv_for_liters(MAX_OPERATIONAL_LITERS)
+    check(liters_from_mv(cap_mv - 2.0) < MAX_OPERATIONAL_LITERS
+          and liters_from_mv(cap_mv + 2.0) == MAX_OPERATIONAL_LITERS,
+          'o teto entra em vigor em ~%.1f mV (~%.0f mm)'
+          % (cap_mv, MAX_OPERATIONAL_LITERS / LITERS_PER_MM))
 
     ok = True
     for mv, liters in CAL_POINTS:
@@ -776,7 +782,9 @@ def main():
     for level in range(0, 1001, 100):
         counts = int(level_mm_to_adc(float(level)) + 0.5)
         _, _, liters = volume_compute(counts, mv_from_adc(counts))
-        expected = level * LITERS_PER_MM
+        # Acima do teto o volume satura DE PROPOSITO: o esperado geometrico e'
+        # limitado ao teto, senao o erro mediria o clamp e nao o ADC.
+        expected = min(level * LITERS_PER_MM, MAX_OPERATIONAL_LITERS)
         error = liters - expected
         worst_sim = max(worst_sim, abs(error))
         if abs(error) > 1900.0:
@@ -894,8 +902,8 @@ def main():
           'primeira leitura sem conexao: vai para a fila (FIRST)')
 
     print('\n== alertas: referencia de 100% e percentuais ==')
-    check(abs(alert_reference() - 40000.0) < 1e-3,
-          'referencia de 100%% = %.0f L (nao mais os 116.651 L antigos)'
+    check(abs(alert_reference() - 30000.0) < 1e-3,
+          'referencia de 100%% = %.0f L (volume maximo do reservatorio, D28)'
           % alert_reference())
 
     cfg = {
@@ -905,12 +913,12 @@ def main():
     }
     check(cfg == {'risk': 60, 'critical': 30, 'hist': 5},
           'percentuais de fabrica lidos de config.h: 60/30/5')
-    check(abs(enter_risk_liters(cfg) - 24000.0) < 1e-3
-          and abs(enter_critical_liters(cfg) - 12000.0) < 1e-3,
+    check(abs(enter_risk_liters(cfg) - 18000.0) < 1e-3
+          and abs(enter_critical_liters(cfg) - 9000.0) < 1e-3,
           'atencao 60%% -> %.0f L | critico 30%% -> %.0f L'
           % (enter_risk_liters(cfg), enter_critical_liters(cfg)))
-    check(abs(recover_risk_liters(cfg) - 26000.0) < 1e-3
-          and abs(recover_critical_liters(cfg) - 14000.0) < 1e-3,
+    check(abs(recover_risk_liters(cfg) - 19500.0) < 1e-3
+          and abs(recover_critical_liters(cfg) - 10500.0) < 1e-3,
           'recuperacao: 65%% -> %.0f L | 35%% -> %.0f L'
           % (recover_risk_liters(cfg), recover_critical_liters(cfg)))
 
@@ -922,8 +930,8 @@ def main():
           and decoded['hist'] == cfg['hist']
           and decoded['level'] == RISK,
           'percentuais 60/30/5 sobrevivem ao registro WCFG de 32 B')
-    check(abs(enter_risk_liters(decoded) - 24000.0) < 1e-3
-          and abs(enter_critical_liters(decoded) - 12000.0) < 1e-3,
+    check(abs(enter_risk_liters(decoded) - 18000.0) < 1e-3
+          and abs(enter_critical_liters(decoded) - 9000.0) < 1e-3,
           'litros recalculados com a referencia nova a partir dos percentuais lidos')
 
     corrupted = bytearray(raw)
@@ -932,21 +940,21 @@ def main():
           'registro com percentual alterado (CRC invalido) e recusado')
 
     other = {'risk': 50, 'critical': 25, 'hist': 10}
-    check(abs(enter_risk_liters(other) - 20000.0) < 1e-3
-          and abs(enter_critical_liters(other) - 10000.0) < 1e-3
-          and abs(recover_risk_liters(other) - 24000.0) < 1e-3
+    check(abs(enter_risk_liters(other) - 15000.0) < 1e-3
+          and abs(enter_critical_liters(other) - 7500.0) < 1e-3
+          and abs(recover_risk_liters(other) - 18000.0) < 1e-3
           and other['risk'] == 50 and other['critical'] == 25
           and other['hist'] == 10,
-          '50/25/10 -> 20.000/10.000/24.000 L, percentuais preservados')
+          '50/25/10 -> 15.000/7.500/18.000 L, percentuais preservados')
 
     state, events = NORMAL, []
-    for volume in (24001.0, 24000.0, 12000.0, 14000.0, 26000.0):
+    for volume in (18001.0, 18000.0, 9000.0, 10500.0, 19500.0):
         state, event = alert_step(state, cfg, volume)
         events.append(event)
     check(events == [NONE_EVENT, RISK_ENTERED, CRITICAL_ENTERED,
                      CRITICAL_RECOVERED, RISK_RECOVERED] and state == NORMAL,
-          'transicoes com a referencia de 40.000 L '
-          '(24.001/24.000/12.000/14.000/26.000 L)')
+          'transicoes com a referencia de 30.000 L '
+          '(18.001/18.000/9.000/10.500/19.500 L)')
 
     # -----------------------------------------------------------------------
     #  Cenarios do simulador: constantes reais de config.h x curva nova
@@ -1036,14 +1044,14 @@ def main():
 
     worst = {
         'has_level': True,
-        'volume': 41520.0,
+        'volume': 30000.0,
         'level': 'CRITICAL',
         'has_rate': True,
         'rate': -9999.0,
-        'rows': [('Hoje', True, 29064.0, 41520.0),
-                 ('Ontem', True, 29064.0, 41520.0),
-                 ('7 dias', True, 29064.0, 41520.0),
-                 ('30 dias', True, 29064.0, 41520.0)],
+        'rows': [('Hoje', True, 29064.0, 30000.0),
+                 ('Ontem', True, 29064.0, 30000.0),
+                 ('7 dias', True, 29064.0, 30000.0),
+                 ('30 dias', True, 29064.0, 30000.0)],
         'ssid': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
         'rssi': -100,
         'version': '9.9.9',
@@ -1113,16 +1121,16 @@ def main():
     check('Rede wi-fi: sem conex\u00e3o\nVers\u00e3o: 9.9.9' in offline,
           'sem conexao e sem leitura: a linha continua antes da versao')
 
-    tabela = status_table([('Hoje', True, 36047.0, 40000.0),
+    tabela = status_table([('Hoje', True, 21047.0, 30000.0),
                            ('Ontem', True, 1850.0, 37383.0),
-                           ('7 dias', True, 1850.0, 103780.0),
-                           ('30 dias', True, 1850.0, 103780.0)])
+                           ('7 dias', True, 1850.0, 41520.0),
+                           ('30 dias', True, 1850.0, 41520.0)])
     esperado_tabela = ('<pre>Per\u00edodo |    M\u00edn |    M\u00e1x |\n'
                        '--------|--------|--------|\n'
-                       'Hoje    | 36.047 | 40.000 |\n'
+                       'Hoje    | 21.047 | 30.000 |\n'
                        'Ontem   |  1.850 | 37.383 |\n'
-                       '7 dias  |  1.850 |103.780 |\n'
-                       '30 dias |  1.850 |103.780 |</pre>')
+                       '7 dias  |  1.850 | 41.520 |\n'
+                       '30 dias |  1.850 | 41.520 |</pre>')
     check(tabela == esperado_tabela,
           '/status: coluna do periodo com 8 colunas (rotulo + separador)')
     if tabela != esperado_tabela:
@@ -1133,19 +1141,19 @@ def main():
     #  /w: layout dos limites (espacos, linhas em branco e negrito)
     # -----------------------------------------------------------------------
     print('\n== /w: limites e estado ==')
-    digitos = ''.join(d + '\ufe0f\u20e3' for d in '39') + '.' + \
+    digitos = ''.join(d + '\ufe0f\u20e3' for d in '29') + '.' + \
               ''.join(d + '\ufe0f\u20e3' for d in '998')
-    check(liters_keycap(39998.0) == digitos,
-          'volume do /w em digitos-emoji (39.998)')
+    check(liters_keycap(29998.0) == digitos,
+          'volume do /w em digitos-emoji (29.998)')
 
     esperado = ('<b>Alertas de n\u00edvel</b>\n'
-                'Refer\u00eancia:  100% = 40.000 L\n'
-                'Aten\u00e7\u00e3o: \u26a0\ufe0f 60% = 24.000 L\n'
-                'Cr\u00edtico:    \u203c\ufe0f  30% = 12.000 L\n'
+                'Refer\u00eancia:  100% = 30.000 L\n'
+                'Aten\u00e7\u00e3o: \u26a0\ufe0f 60% = 18.000 L\n'
+                'Cr\u00edtico:    \u203c\ufe0f  30% = 9.000 L\n'
                 'Margem retorno: 5 pontos %\n'
                 'Volume atual:  \u2705 <b>NORMAL</b>\n'
                 '\n' + digitos)
-    obtido = warnings_message(cfg, 'NORMAL', 39998.0, True)
+    obtido = warnings_message(cfg, 'NORMAL', 29998.0, True)
     check(obtido == esperado,
           '/w reproduz o layout pedido (negrito, espacos e linha em branco)')
     if obtido != esperado:
@@ -1157,7 +1165,7 @@ def main():
           % (len(obtido.encode('utf-8')), TG_MESSAGE_MAX))
 
     pior = {'risk': 100, 'critical': 99, 'hist': 100}
-    pior_texto = warnings_message(pior, 'CRITICAL', 41520.0, True)
+    pior_texto = warnings_message(pior, 'CRITICAL', 30000.0, True)
     check(len(pior_texto.encode('utf-8')) < TG_MESSAGE_MAX,
           '/w no pior caso cabe em TG_MESSAGE_MAX (%d de %d bytes)'
           % (len(pior_texto.encode('utf-8')), TG_MESSAGE_MAX))
@@ -1169,7 +1177,7 @@ def main():
           '/w sem leitura: linha final unica, sem bloco de digitos')
 
     aplicado = 'Limites atualizados.\n' + warnings_limits(cfg, 'NORMAL',
-                                                          39998.0, True)
+                                                          29998.0, True)
     check(aplicado.startswith('Limites atualizados.\n')
           and 'Alertas de n\u00edvel' not in aplicado
           and 'Margem retorno: 5 pontos %' in aplicado,

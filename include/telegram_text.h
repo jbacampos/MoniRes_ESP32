@@ -899,7 +899,7 @@ inline void buildResetFailedMessage(const char *reason, char *out,
 // Por que nao ha volume aqui: o aviso sai na primeira consulta (~1 s apos o
 // boot), quando a media movel tem poucas amostras da fase de energizacao. Esse
 // numero nao e' o volume do tanque - pode sair instavel e, com o tanque no topo,
-// cair no teto operacional (40.000 L) por um viés de poucos mV. O volume de
+// cair no teto operacional (30.000 L) por um viés de poucos mV. O volume de
 // AGORA e' o do /status, que responde com a janela do filtro cheia; as mensagens
 // de alerta trazem o volume do instante da transicao.
 //

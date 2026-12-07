@@ -57,15 +57,18 @@ extern const size_t kCalPointCount;
 // ---------------------------------------------------------------------------
 //  Limite operacional - UNICO ponto de configuracao do teto
 //
-//  Valor provisorio, a revisar depois de observado o historico real do
-//  reservatorio. Tem duas funcoes inseparaveis:
+//  Definido pelo responsavel do projeto em 2026-12-07: o reservatorio tem
+//  30.000 L de volume maximo (D28, docs/MIGRATION_DECISIONS.md). Substitui os
+//  40.000 L provisorios do D13. Tem duas funcoes inseparaveis:
 //    - limita o volume publicado/apresentado (display, ThingsBoard, fila
 //      offline, historico, taxa, alertas e Telegram);
 //    - e' a referencia de 100% dos percentuais de alerta
 //      (ver alerts::maxReferenceLiters()).
-//  Trocar este valor basta: nenhum outro arquivo o duplica.
+//  Trocar este valor basta: nenhum outro arquivo o duplica. Consequencia
+//  aceita: a curva sobe ate 41.520 L (1000 mm), entao acima de ~785,8 mV
+//  (~722 mm) o volume lido fica preso no teto.
 // ---------------------------------------------------------------------------
-constexpr float kMaxOperationalLiters = 40000.0f;
+constexpr float kMaxOperationalLiters = 30000.0f;
 
 struct Measurement {
   uint16_t adc = 0;         // contagem bruta do ADC (diagnostico/simulador)

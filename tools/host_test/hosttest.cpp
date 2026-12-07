@@ -253,17 +253,20 @@ int main() {
             near(volume::litersForMilliVolts(3300.0), 41520.0, 0.01),
         "acima de 1092,52 mV: curva satura em 41.520 L, sem extrapolacao");
 
-  // 6) Limite OPERACIONAL de 40.000 L aplicado sobre a curva.
-  check(near(volume::litersFromMilliVolts(1092.52), 40000.0, 0.01) &&
-            near(volume::litersFromMilliVolts(3300.0), 40000.0, 0.01),
-        "limite operacional de 40.000 L (a curva continua em 41.520 L)");
+  // 6) Limite OPERACIONAL de 30.000 L aplicado sobre a curva.
+  check(near(volume::litersFromMilliVolts(1092.52), 30000.0, 0.01) &&
+            near(volume::litersFromMilliVolts(3300.0), 30000.0, 0.01),
+        "limite operacional de 30.000 L (a curva continua em 41.520 L)");
   check(volume::litersFromMilliVolts(1000.0f) < volume::kMaxOperationalLiters &&
             near(volume::litersFromMilliVolts(1000.0f),
                  volume::litersForMilliVolts(1000.0f), 0.01),
         "abaixo do teto o volume passa sem corte (curva = operacional)");
-  check(volume::litersFromMilliVolts(1049.0f) < volume::kMaxOperationalLiters &&
-            volume::litersFromMilliVolts(1051.0f) == volume::kMaxOperationalLiters,
-        "o teto entra em vigor em ~1049,7 mV (1000 mm -> 41.520 L)");
+  // O teto entra em vigor na tensao em que a curva alcanca o limite operacional
+  // (30.000 L = ~785,8 mV, ~722 mm): abaixo dela o volume passa, acima satura.
+  const float capMv = volume::milliVoltsForLiters(volume::kMaxOperationalLiters);
+  check(volume::litersFromMilliVolts(capMv - 2.0f) < volume::kMaxOperationalLiters &&
+            volume::litersFromMilliVolts(capMv + 2.0f) == volume::kMaxOperationalLiters,
+        "o teto entra em vigor em ~785,8 mV (~722 mm)");
 
   // 7) Inverso da curva (usado pelo simulador) nos 11 pontos.
   bool inverseOk = true;
@@ -289,7 +292,10 @@ int main() {
     const uint16_t counts = static_cast<uint16_t>(adc + 0.5f);
     const volume::Measurement m =
         volume::compute(counts, volume::milliVoltsFromAdc(counts));
-    const double expected = (double)level * 41.52;
+    // Acima do teto o volume satura DE PROPOSITO: o esperado geometrico e
+    // limitado ao teto, senao o erro mediria o clamp e nao o ADC.
+    const double expected = std::fmin((double)level * 41.52,
+                                      (double)volume::kMaxOperationalLiters);
     const double error = (double)m.liters - expected;
     if (std::fabs(error) > worstSim) {
       worstSim = std::fabs(error);
@@ -327,8 +333,8 @@ int main() {
   // -------------------------------------------------------------------------
   std::printf("\n== alertas: referencia de 100%% e percentuais ==\n");
 
-  check(near(alerts::maxReferenceLiters(), 40000.0, 1e-3),
-        "referencia de 100% = 40.000 L (nao mais os 116.651 L da escala antiga)");
+  check(near(alerts::maxReferenceLiters(), 30000.0, 1e-3),
+        "referencia de 100% = 30.000 L (volume maximo do reservatorio, D28)");
 
   alerts::Config cfg;
   cfg.riskPct = 60;
@@ -336,12 +342,12 @@ int main() {
   cfg.histPct = 5;
   check(alerts::validate(cfg) == alerts::ConfigError::OK,
         "limites de fabrica 60/30/5 continuam validos");
-  check(near(alerts::enterRiskLiters(cfg), 24000.0, 1e-3) &&
-            near(alerts::enterCriticalLiters(cfg), 12000.0, 1e-3),
-        "atencao 60% -> 24.000 L | critico 30% -> 12.000 L");
-  check(near(alerts::recoverRiskLiters(cfg), 26000.0, 1e-3) &&
-            near(alerts::recoverCriticalLiters(cfg), 14000.0, 1e-3),
-        "recuperacao: 65% -> 26.000 L | 35% -> 14.000 L");
+  check(near(alerts::enterRiskLiters(cfg), 18000.0, 1e-3) &&
+            near(alerts::enterCriticalLiters(cfg), 9000.0, 1e-3),
+        "atencao 60% -> 18.000 L | critico 30% -> 9.000 L");
+  check(near(alerts::recoverRiskLiters(cfg), 19500.0, 1e-3) &&
+            near(alerts::recoverCriticalLiters(cfg), 10500.0, 1e-3),
+        "recuperacao: 65% -> 19.500 L | 35% -> 10.500 L");
 
   // Percentuais preservados na persistencia (registro WCFG de 32 B).
   uint8_t raw[alerts::RECORD_SIZE] = {0};
@@ -358,8 +364,8 @@ int main() {
   check(decoded && alerts::sameConfig(loaded.config, cfg) &&
             loaded.level == alerts::Level::RISK,
         "percentuais 60/30/5 sobrevivem ao registro persistido, intactos");
-  check(near(alerts::enterRiskLiters(loaded.config), 24000.0, 1e-3) &&
-            near(alerts::enterCriticalLiters(loaded.config), 12000.0, 1e-3),
+  check(near(alerts::enterRiskLiters(loaded.config), 18000.0, 1e-3) &&
+            near(alerts::enterCriticalLiters(loaded.config), 9000.0, 1e-3),
         "litros recalculados com a referencia nova usando os percentuais lidos");
 
   // Outro conjunto: os litros acompanham o percentual configurado.
@@ -368,25 +374,25 @@ int main() {
   other.criticalPct = 25;
   other.histPct = 10;
   check(alerts::validate(other) == alerts::ConfigError::OK &&
-            near(alerts::enterRiskLiters(other), 20000.0, 1e-3) &&
-            near(alerts::enterCriticalLiters(other), 10000.0, 1e-3) &&
-            near(alerts::recoverRiskLiters(other), 24000.0, 1e-3) &&
+            near(alerts::enterRiskLiters(other), 15000.0, 1e-3) &&
+            near(alerts::enterCriticalLiters(other), 7500.0, 1e-3) &&
+            near(alerts::recoverRiskLiters(other), 18000.0, 1e-3) &&
             other.riskPct == 50 && other.criticalPct == 25 && other.histPct == 10,
-        "50/25/10 -> 20.000/10.000/24.000 L, percentuais preservados");
+        "50/25/10 -> 15.000/7.500/18.000 L, percentuais preservados");
 
-  // Transicoes com a referencia de 40.000 L (mesmas regras de histerese).
+  // Transicoes com a referencia de 30.000 L (mesmas regras de histerese).
   alerts::Level level = alerts::Level::NORMAL;
-  check(alerts::step(level, cfg, 24001.0f) == alerts::Event::NONE &&
+  check(alerts::step(level, cfg, 18001.0f) == alerts::Event::NONE &&
             level == alerts::Level::NORMAL,
-        "24.001 L: continua NORMAL");
-  check(alerts::step(level, cfg, 24000.0f) == alerts::Event::RISK_ENTERED,
-        "24.000 L (60%): atinge a atencao");
-  check(alerts::step(level, cfg, 12000.0f) == alerts::Event::CRITICAL_ENTERED,
-        "12.000 L (30%): atinge o critico");
-  check(alerts::step(level, cfg, 14000.0f) == alerts::Event::CRITICAL_RECOVERED,
-        "14.000 L (35%): recupera do critico");
-  check(alerts::step(level, cfg, 26000.0f) == alerts::Event::RISK_RECOVERED,
-        "26.000 L (65%): recupera da atencao");
+        "18.001 L: continua NORMAL");
+  check(alerts::step(level, cfg, 18000.0f) == alerts::Event::RISK_ENTERED,
+        "18.000 L (60%): atinge a atencao");
+  check(alerts::step(level, cfg, 9000.0f) == alerts::Event::CRITICAL_ENTERED,
+        "9.000 L (30%): atinge o critico");
+  check(alerts::step(level, cfg, 10500.0f) == alerts::Event::CRITICAL_RECOVERED,
+        "10.500 L (35%): recupera do critico");
+  check(alerts::step(level, cfg, 19500.0f) == alerts::Event::RISK_RECOVERED,
+        "19.500 L (65%): recupera da atencao");
   check(level == alerts::Level::NORMAL, "estado volta a NORMAL no fim do ciclo");
 
   // -------------------------------------------------------------------------
@@ -474,33 +480,33 @@ int main() {
   // Tabela de periodos: rotulo com 8 colunas. "Período" tem 7 caracteres mas 8
   // bytes em UTF-8 - por isso o literal do cabecalho leva um espaco proprio.
   char row[40];
-  formatStatusRow("Hoje", true, 36047.0f, 40000.0f, row, sizeof(row));
-  check(std::strcmp(row, "Hoje    | 36.047 | 40.000 |") == 0,
+  formatStatusRow("Hoje", true, 21047.0f, 30000.0f, row, sizeof(row));
+  check(std::strcmp(row, "Hoje    | 21.047 | 30.000 |") == 0,
         "tabela: rotulo com 8 colunas e valores com 7");
-  formatStatusRow("30 dias", true, 1850.0f, 103780.0f, row, sizeof(row));
-  check(std::strcmp(row, "30 dias |  1.850 |103.780 |") == 0,
-        "tabela: '30 dias' alinhado e valor de 6 digitos sem espaco extra");
+  formatStatusRow("30 dias", true, 1850.0f, 41520.0f, row, sizeof(row));
+  check(std::strcmp(row, "30 dias |  1.850 | 41.520 |") == 0,
+        "tabela: '30 dias' alinhado e o maior volume da curva (41.520 L)");
 
   TelegramStatusData tableData;
   tableData.hasToday = true;
-  tableData.todayMinL = 36047.0f;
-  tableData.todayMaxL = 40000.0f;
+  tableData.todayMinL = 21047.0f;
+  tableData.todayMaxL = 30000.0f;
   tableData.hasYesterday = true;
   tableData.yesterdayMinL = 1850.0f;
   tableData.yesterdayMaxL = 37383.0f;
   tableData.hasLast7 = true;
   tableData.last7MinL = 1850.0f;
-  tableData.last7MaxL = 103780.0f;
+  tableData.last7MaxL = 41520.0f;
   tableData.hasLast30 = true;
   tableData.last30MinL = 1850.0f;
-  tableData.last30MaxL = 103780.0f;
+  tableData.last30MaxL = 41520.0f;
   char table[224];
   formatStatusTable(tableData, table, sizeof(table));
   check(std::strstr(table,
                     "<pre>Per\u00edodo |    M\u00edn |    M\u00e1x |\n"
                     "--------|--------|--------|\n") == table,
         "tabela: cabecalho e separador com 8+8+8 colunas");
-  check(std::strstr(table, "\n30 dias |  1.850 |103.780 |</pre>") != nullptr,
+  check(std::strstr(table, "\n30 dias |  1.850 | 41.520 |</pre>") != nullptr,
         "tabela: ultima linha alinhada");
   std::printf("        tabela: %u de %u bytes\n",
               static_cast<unsigned>(std::strlen(table)), 224u);
@@ -512,16 +518,16 @@ int main() {
   std::printf("\n== /w: limites e estado ==\n");
 
   char warnings[TG_MESSAGE_MAX];
-  buildWarningsMessage(cfg, alerts::Level::NORMAL, 39998.0f, true, warnings,
+  buildWarningsMessage(cfg, alerts::Level::NORMAL, 29998.0f, true, warnings,
                        sizeof(warnings));
   check(std::strstr(warnings, "<b>Alertas de n\u00edvel</b>\n") == warnings,
         "/w comeca com o titulo em negrito");
-  check(std::strstr(warnings, "Refer\u00eancia:  100% = 40.000 L\n") != nullptr,
-        "/w: referencia com dois espacos (100% = 40.000 L)");
-  check(std::strstr(warnings, "Aten\u00e7\u00e3o: \u26a0\ufe0f 60% = 24.000 L\n") != nullptr,
+  check(std::strstr(warnings, "Refer\u00eancia:  100% = 30.000 L\n") != nullptr,
+        "/w: referencia com dois espacos (100% = 30.000 L)");
+  check(std::strstr(warnings, "Aten\u00e7\u00e3o: \u26a0\ufe0f 60% = 18.000 L\n") != nullptr,
         "/w: linha de atencao (emoji + percentual + litros)");
   check(std::strstr(warnings,
-                    "Cr\u00edtico:    \u203c\ufe0f  30% = 12.000 L\n") != nullptr,
+                    "Cr\u00edtico:    \u203c\ufe0f  30% = 9.000 L\n") != nullptr,
         "/w: linha critica alinhada por espacos");
   check(std::strstr(warnings, "Margem retorno: 5 pontos %\n") != nullptr,
         "/w: margem de retorno em pontos percentuais");
@@ -540,7 +546,7 @@ int main() {
         "/w sem leitura: linha final unica, sem bloco de digitos");
 
   char warningsApplied[TG_MESSAGE_MAX];
-  buildWarningsAppliedMessage(cfg, alerts::Level::NORMAL, 39998.0f, true,
+  buildWarningsAppliedMessage(cfg, alerts::Level::NORMAL, 29998.0f, true,
                               warningsApplied, sizeof(warningsApplied));
   check(std::strstr(warningsApplied, "Limites atualizados.\n") == warningsApplied &&
             std::strstr(warningsApplied, "Alertas de n\u00edvel") == nullptr,

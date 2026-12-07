@@ -4,7 +4,7 @@ Este documento liga cada arquivo do projeto original `Monitora_Reserv` (ESP8266)
 
 - Original: `d:\João\OneDrive\Documentos\Arduino\Monitora_Reserv`
 - Novo: `d:\João\OneDrive\Documentos\Arduino\MoniRes_ESP32`
-- Ultima atualizacao: 2026-11-23 (Etapa 1); nota de calibracao acrescentada em 2026-12-03 (D13)
+- Ultima atualizacao: 2026-11-23 (Etapa 1); nota de calibracao acrescentada em 2026-12-03 (D13); teto operacional revisto para 30.000 L em 2026-12-07 (D28)
 
 ## Copiados sem nenhuma alteracao
 

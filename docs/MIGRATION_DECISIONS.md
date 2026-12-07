@@ -110,7 +110,11 @@ Os modulos consomem apenas as derivadas `USE_SIMULATOR` e `USE_TEST_ENDPOINTS`, 
 
 Para a bancada, `sensor::lastMilliVolts()` passa a expor o mV bruto da amostra (antes so a contagem de 10 bits era visivel, em passos de ~3,23 mV) e o log de boot registra a calibracao em vigor sempre que a fonte e' o sensor real; o diagnostico periodico imprime `adc_mv=`. Os textos acima so aparecem fora do simulador, portanto o log de `TEST_SIMULATOR` permanece identico ao anterior.
 
-## D13 - Calibracao por tensao (mV) com teto operacional de 40.000 L
+## D13 - Calibracao por tensao (mV) com teto operacional provisorio de 40.000 L
+
+> **Atualizado pelo D28 (2026-12-07):** o teto passou a **30.000 L**, o volume
+> maximo do reservatorio. Os numeros de 40.000 L desta decisao ficam como
+> registro historico.
 
 **Decisao:** a conversao do sensor passou a ser uma **curva tensao -> litros**
 (`volume::litersFromMilliVolts()`), aplicada imediatamente depois da aquisicao. A
@@ -191,13 +195,13 @@ instante em digitos-emoji depois de uma linha em branco.
 
 ```text
 <b>Alertas de nível</b>
-Referência:  100% = 40.000 L
-Atenção: ⚠️ 60% = 24.000 L
-Crítico:    ‼️  30% = 12.000 L
+Referência:  100% = 30.000 L
+Atenção: ⚠️ 60% = 18.000 L
+Crítico:    ‼️  30% = 9.000 L
 Margem retorno: 5 pontos %
 Volume atual:  ✅ NORMAL
 
-3️⃣9️⃣.9️⃣9️⃣8️⃣
+2️⃣9️⃣.9️⃣9️⃣8️⃣
 ```
 
 **Alinhamento por ESPACOS, sem `<pre>`:** o /w nao tem colunas (nao e' a tabela
@@ -213,7 +217,7 @@ bloco de digitos (nao ha numero para converter).
 fonte unica do formato. `alertLevelName()` deixou de ser usado pelo /w (o layout
 usa o emblema), mas permanece como o nome em texto puro do nivel.
 
-**Tamanho:** 221 bytes no caso de referencia e 229 no pior caso, dentro de
+**Tamanho:** 220 bytes no caso de referencia e 229 no pior caso, dentro de
 `TG_MESSAGE_MAX` (448). O layout e' conferido caractere a caractere no espelho de
 host (`tools/host_test/check_logic.py`).
 
@@ -319,17 +323,18 @@ para 8 colunas, para "30 dias" respirar:
 ```text
 Período |    Mín |    Máx |
 --------|--------|--------|
-Hoje    | 36.047 | 40.000 |
+Hoje    | 21.047 | 30.000 |
 Ontem   |  1.850 | 37.383 |
-7 dias  |  1.850 |103.780 |
-30 dias |  1.850 |103.780 |
+7 dias  |  1.850 | 41.520 |
+30 dias |  1.850 | 41.520 |
 ```
 
 **Detalhe do UTF-8:** `%-8s` preenche por BYTES, e "Período" tem 7 caracteres
 mas 8 bytes. Sem cuidado, o cabecalho sairia uma casa menor que as linhas; por
 isso o rotulo do cabecalho e' o literal `"Período "` (com o espaco junto) e o
 separador passou a `--------|`. As colunas de valor continuam com 7 (o maior
-volume agrupado cabe exatamente: `103.780`).
+volume da curva, `41.520`, cabe com folga - e valores gravados antes do D28, de
+ate 40.000 L, tambem).
 
 **Custo:** +6 B no `/status` (1 por linha, 1 no cabecalho e 1 no separador):
 385 -> **391 B** de 480. A tabela inteira (com as tags `<pre>`) fica em **181 de
@@ -686,7 +691,7 @@ sendo o UNICO ponto de configuracao: `src/thingsboard_manager.cpp` apenas repass
 constante para `publish_policy::decide()`.
 
 **Por que:** 100 L sao ~2,4 mm de nivel (100 / 41,52 L/mm) e ~0,25% do teto
-operacional de 40.000 L (D13). Filtra a ondulacao natural do reservatorio sem
+operacional de 30.000 L (D28). Filtra a ondulacao natural do reservatorio sem
 esconder uma mudanca real de volume, e a publicacao por mudanca deixa de gastar
 uma mensagem a cada 50 L.
 
@@ -708,6 +713,61 @@ cenarios offline. `check_logic.py` LE `TB_PUBLISH_DELTA_LITERS` de
 `include/config.h` (em vez de repetir o numero), usa o valor nas fronteiras e
 confere que ele vale 100 L, para o espelho nunca divergir do firmware.
 
+## D28 - Teto operacional (100% dos alertas) = 30.000 L
+
+**Decisao:** o limite operacional de volume passa de **40.000 L para 30.000 L**
+(`volume::kMaxOperationalLiters`, `include/volume.h`), que e o volume maximo do
+reservatorio. Continua sendo o UNICO ponto de configuracao: ele limita o volume
+publicado/apresentado (display, ThingsBoard, fila offline, historico, taxa,
+alertas e Telegram) **e** e a referencia de 100% dos percentuais de alerta
+(`alerts::maxReferenceLiters()`), de modo que os dois usos nao podem divergir.
+
+**O que o firmware NAO precisou mudar:** nenhum consumidor recalcula o teto.
+`src/volume.cpp` (clamp), `alerts.h` (percentual -> litros), `telegram_text.h`
+(`/w` e `/status`) e `src/main.cpp` (log de boot) leem a constante. Os
+percentuais configurados por `/w` continuam persistidos como percentuais
+(registro `WCFG` de 32 B, inalterado): os litros derivados sao recalculados no
+boot. Nenhum formato persistido mudou.
+
+**Numeros com os limites de fabrica (60/30/5):**
+
+| | Antes (40.000 L) | Agora (30.000 L) |
+|---|---:|---:|
+| Referencia de 100% | 40.000 L | **30.000 L** |
+| Atencao 60% | 24.000 L | **18.000 L** |
+| Critico 30% | 12.000 L | **9.000 L** |
+| Recuperacao do critico 35% | 14.000 L | **10.500 L** |
+| Recuperacao da atencao 65% | 26.000 L | **19.500 L** |
+
+Em nivel: os quatro limiares caem de 578/289/337/626 mm para
+**434/217/253/470 mm**. O CYCLE do simulador continua cruzando os quatro avisos,
+agora em ~76/105/141/170 s de um ciclo de 240 s.
+
+**Consequencias aceitas:**
+
+- a curva continua subindo ate 41.520 L (1000 mm): acima de **~785,8 mV
+  (~722 mm)** o volume lido fica PRESO em 30.000 L. Enquanto o reservatorio nao
+  passar de 30.000 L, a faixa 722..1000 mm nao e usada;
+- o `/status` pode mostrar maximos acima de 30.000 L por ate 30 dias: sao linhas
+  do anel de historico gravadas por um firmware anterior (teto de 40.000 L) que
+  nao sao reescritas - o painel continua fiel ao que foi medido;
+- o `/w` passa a mostrar `100% = 30.000 L`, `60% = 18.000 L` e `30% = 9.000 L`
+  (mesmos percentuais, litros recalculados);
+- o aviso de alerta no Telegram continua mostrando o volume da transicao, que
+  agora nunca passa de 30.000 L.
+
+**Custo:** nenhum em RAM, flash ou formato. O `/w` fica 1 byte menor (**220 B**) e
+o `/status` no pior caso continua em 494 B de `TG_MESSAGE_MAX` (768). Versao do
+firmware: **2.4.3**.
+
+**Teste:** `hosttest.cpp` e `check_logic.py` passaram a exigir 30.000 L de
+referencia, os limiares 18.000/9.000 L (entrada) e 19.500/10.500 L (recuperacao),
+as fronteiras 18.001/18.000/9.000/10.500/19.500 L, a tensao de entrada do teto
+(`milliVoltsForLiters(30000)` mais/menos 2 mV) e o texto do `/w`. O teste do
+simulador passou a limitar o esperado geometrico ao teto, para o clamp nao ser
+lido como erro de ADC. `check_logic.py` tambem confere que a constante lida de
+`volume.h` vale 30.000 L.
+
 ## Pendencias de medicao (nao decididas por suposicao)
 
 1. Atenuacao definitiva do ADC (D2). Curva de calibracao por mV: **implementada**
@@ -718,7 +778,7 @@ confere que ele vale 100 L, para o espelho nunca divergir do firmware.
 4. Stack high-water do `loopTask` e decisao sobre WDT explicito (D9).
 5. Confirmacao de que `ftruncate()` funciona no VFS do LittleFS instalado (D4).
 6. Tabela de particoes customizada somente se OTA for requisito futuro (D3).
-7. Revisao do teto operacional de 40.000 L com o historico real do reservatorio (D13).
+7. ~~Revisao do teto operacional de 40.000 L~~ **resolvida no D28** (2026-12-07): o teto passou a 30.000 L, o volume maximo do reservatorio.
 
 ## Criterio de conclusao da Etapa 1
 

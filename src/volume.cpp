@@ -25,7 +25,7 @@ const CalPoint kCalPoints[] = {
     {761.24f, 29064.0f},   //  700 mm
     {870.20f, 33216.0f},   //  800 mm
     {975.55f, 37368.0f},   //  900 mm
-    {1092.52f, 41520.0f},  // 1000 mm -> teto da curva (o teto operacional e' 40.000 L)
+    {1092.52f, 41520.0f},  // 1000 mm -> teto da curva (o teto operacional e' 30.000 L)
 };
 
 const size_t kCalPointCount = sizeof(kCalPoints) / sizeof(kCalPoints[0]);

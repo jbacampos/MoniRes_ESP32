@@ -93,7 +93,8 @@ static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
 // constexpr char FIRMWARE_VERSION[] = "2.3.0"; // /ota force
 // constexpr char FIRMWARE_VERSION[] = "2.4.0"; // /reset em dois passos, com confirmacao de 2 min
 // constexpr char FIRMWARE_VERSION[] = "2.4.1"; // /help em blocos
-constexpr char FIRMWARE_VERSION[] = "2.4.2"; // delta de publicacao no ThingsBoard em 100 L
+// constexpr char FIRMWARE_VERSION[] = "2.4.2"; // delta de publicacao no ThingsBoard em 100 L
+constexpr char FIRMWARE_VERSION[] = "2.4.3"; // teto operacional de 30.000 L (volume maximo do reservatorio)
 
 // ---------------------------------------------------------------------------
 //  Hardware (ESP32 DevKit V1 30 pinos / WROOM-32)
@@ -208,11 +209,11 @@ constexpr float SIM_RECOVERY_END_MM        = 900.0f;
 // CYCLE: esvazia de SIM_DRAINING_START_MM ate SIM_DRAINING_END_MM em
 // SIM_CYCLE_DRAIN_MS, enche de volta em SIM_CYCLE_FILL_MS e recomeca, para
 // sempre. Com os limites de fabrica (atencao 60%, critico 30%, histerese 5%) e a
-// referencia de 100% em 40.000 L, os limiares ficam em 24.000 L (578 mm),
-// 12.000 L (289 mm), recuperacao do critico em 14.000 L (337 mm) e da atencao em
-// 26.000 L (626 mm). Um ciclo de 240 s percorre, nesta ordem: atingiu a atencao
-// (~57 s), atingiu o critico (~95 s), recuperou-se do critico (~152 s) e
-// recuperou-se da atencao (~191 s) - os quatro avisos, mais as histereses de um
+// referencia de 100% em 30.000 L, os limiares ficam em 18.000 L (434 mm),
+// 9.000 L (217 mm), recuperacao do critico em 10.500 L (253 mm) e da atencao em
+// 19.500 L (470 mm). Um ciclo de 240 s percorre, nesta ordem: atingiu a atencao
+// (~76 s), atingiu o critico (~105 s), recuperou-se do critico (~141 s) e
+// recuperou-se da atencao (~170 s) - os quatro avisos, mais as histereses de um
 // lado so. O OSCILLATING, em contraste, oscila em volta de 550 mm (350..750) e
 // so cruza a atencao.
 constexpr uint32_t SIM_CYCLE_DRAIN_MS = 120000UL;
@@ -388,7 +389,7 @@ static_assert(TELEGRAM_RESET_CONFIRM_MS / 60000UL == 2,
 //    enquanto o filtro esta subindo ou descendo rapido.
 //
 // D27 (docs/MIGRATION_DECISIONS.md): o delta passou de 50 L para 100 L. 100 L
-// sao ~2,4 mm de nivel (100 / 41,52) e ~0,25% do teto operacional de 40.000 L:
+// sao ~2,4 mm de nivel (100 / 41,52) e ~0,33% do teto operacional de 30.000 L:
 // filtra a ondulacao natural do reservatorio sem esconder uma variacao real.
 // FIRST, RECONNECT e o heartbeat de 1 h NAO dependem deste delta.
 constexpr float    TB_PUBLISH_DELTA_LITERS    = 100.0f;
@@ -581,8 +582,8 @@ static_assert(GITHUB_OTA_MIN_IMAGE_BYTES >= 131072UL,
 //    subiu para >= lr + hist       -> "recuperou-se do nivel de atencao"
 //
 //  Os limiares sao PERCENTUAIS DO LIMITE OPERACIONAL de volume
-//  (volume::kMaxOperationalLiters): 100% = 40.000 L, valor PROVISORIO que sera
-//  revisto depois de observado o historico real do reservatorio.
+//  (volume::kMaxOperationalLiters): 100% = 30.000 L, o volume maximo do
+//  reservatorio definido em 2026-12-07 (D28).
 //
 //  A referencia dos alertas e' a MESMA constante que limita o volume publicado e
 //  apresentado - um teto, duas funcoes. Nao existe mais a referencia de
