@@ -10,3 +10,8 @@ include/secrets.h
 
 # Imagens locais do LittleFS
 *.bin
+
+# Outros
+*.png
+*.txt
+*.zip

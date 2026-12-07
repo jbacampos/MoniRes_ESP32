@@ -678,6 +678,36 @@ documentadas e a **contagem** de NBSP antes de cada linha recuada;
 recuos), mede os 709 B e valida o mesmo recuo.
 
 
+## D27 - Variacao minima de publicacao no ThingsBoard: 100 L
+
+**Decisao:** o delta que justifica uma publicacao por mudanca significativa passa
+de **50 L para 100 L** (`TB_PUBLISH_DELTA_LITERS`, `include/config.h`). Ele continua
+sendo o UNICO ponto de configuracao: `src/thingsboard_manager.cpp` apenas repassa a
+constante para `publish_policy::decide()`.
+
+**Por que:** 100 L sao ~2,4 mm de nivel (100 / 41,52 L/mm) e ~0,25% do teto
+operacional de 40.000 L (D13). Filtra a ondulacao natural do reservatorio sem
+esconder uma mudanca real de volume, e a publicacao por mudanca deixa de gastar
+uma mensagem a cada 50 L.
+
+**O que NAO muda:**
+
+- `FIRST` (primeira leitura valida do boot), `RECONNECT` (primeira publicacao
+  depois de reconectar ao MQTT) e `HEARTBEAT` (1 h) nao dependem do delta;
+- `TB_MIN_PUBLISH_INTERVAL_MS` (10 s) continua valendo: o delta so publica
+  depois do intervalo minimo;
+- a fila offline continua recebendo toda amostra que a politica aprova - o delta
+  decide quando publicar, nao o que guardar;
+- formato persistido, historico, alertas e textos do Telegram: intocados.
+
+**Custo:** nenhum em RAM, flash ou formato persistido. So a frequencia de
+mensagens MQTT cai quando o nivel varia lentamente. Versao do firmware: **2.4.2**.
+
+**Teste:** `hosttest.cpp` cobre a fronteira 99 L/100 L, o intervalo minimo e os
+cenarios offline. `check_logic.py` LE `TB_PUBLISH_DELTA_LITERS` de
+`include/config.h` (em vez de repetir o numero), usa o valor nas fronteiras e
+confere que ele vale 100 L, para o espelho nunca divergir do firmware.
+
 ## Pendencias de medicao (nao decididas por suposicao)
 
 1. Atenuacao definitiva do ADC (D2). Curva de calibracao por mV: **implementada**

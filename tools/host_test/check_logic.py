@@ -86,6 +86,10 @@ LITERS_PER_MM = read_const('kLitersPerMm', read_header('volume.h'))
 ADC_VREF = read_const('kAdcReferenceV', read_header('volume.h'))
 ADC_MAX = read_const('kAdcMaxCounts', read_header('volume.h'))
 
+# Delta minimo de publicacao por mudanca significativa: lido de config.h, para o
+# espelho nunca divergir do firmware (D27).
+TB_PUBLISH_DELTA_LITERS = read_const('TB_PUBLISH_DELTA_LITERS')
+
 # Cadeia do programa original (congelada): NAO participa da conversao nova,
 # serve apenas de referencia historica do tamanho da correcao.
 LEGACY_OFFSET_MM = 50.0
@@ -179,7 +183,8 @@ class PublishGate:
     gravacao ser confirmada.
     """
 
-    def __init__(self, delta=50.0, heartbeat_ms=3600000, min_interval_ms=10000):
+    def __init__(self, delta=TB_PUBLISH_DELTA_LITERS, heartbeat_ms=3600000,
+                 min_interval_ms=10000):
         self.delta = F32(delta)
         self.heartbeat_ms = heartbeat_ms
         self.min_interval_ms = min_interval_ms
@@ -795,7 +800,7 @@ def main():
     policy = {
         'sampleValid': False, 'hasPublished': False, 'publishAfterReconnect': False,
         'volumeL': 1000.0, 'lastPublishedL': 1000.0, 'nowMs': 2000,
-        'lastPublishMs': 1000, 'deltaLiters': 50.0,
+        'lastPublishMs': 1000, 'deltaLiters': TB_PUBLISH_DELTA_LITERS,
         'heartbeatMs': 3600000, 'minIntervalMs': 10000,
     }
 
@@ -807,9 +812,16 @@ def main():
     policy_case('NONE', 'sem leitura valida')
     policy_case('FIRST', 'primeira leitura valida', sampleValid=True)
     policy_case('NONE', 'volume igual, heartbeat distante', hasPublished=True)
-    policy_case('NONE', 'variacao de 49 L (< delta)', volumeL=1049.0)
-    policy_case('NONE', 'delta atingido antes do intervalo minimo', volumeL=1050.0)
-    policy_case('DELTA', 'delta de 50 L apos 10 s', nowMs=11000)
+    check(TB_PUBLISH_DELTA_LITERS == 100.0,
+          'delta minimo de publicacao lido de config.h: %.0f L'
+          % TB_PUBLISH_DELTA_LITERS)
+    policy_case('NONE', 'variacao de %.0f L (< delta)'
+                % (TB_PUBLISH_DELTA_LITERS - 1.0),
+                volumeL=1000.0 + TB_PUBLISH_DELTA_LITERS - 1.0)
+    policy_case('NONE', 'delta atingido antes do intervalo minimo',
+                volumeL=1000.0 + TB_PUBLISH_DELTA_LITERS)
+    policy_case('DELTA', 'delta de %.0f L apos 10 s' % TB_PUBLISH_DELTA_LITERS,
+                nowMs=11000)
     policy_case('HEARTBEAT', '60 min sem mudanca', nowMs=1000 + 3600000, volumeL=1000.0)
     policy_case('RECONNECT', 'reconexao publica imediatamente', nowMs=2000,
                 publishAfterReconnect=True)
@@ -832,12 +844,12 @@ def main():
     check(gate.pending == 1,
           'offline ~10 s sem variacao: nenhum registro por ciclo de 250 ms')
 
-    gate.step(12000, 1080.0, False)
+    gate.step(12000, 1000.0 + TB_PUBLISH_DELTA_LITERS, False)
     check(gate.last_reason == 'DELTA' and gate.pending == 2,
           'offline: DELTA apos o intervalo minimo enfileira')
-    gate.step(12250, 1140.0, False)
+    gate.step(12250, 1000.0 + 2.0 * TB_PUBLISH_DELTA_LITERS, False)
     check(gate.pending == 2, 'offline: DELTA antes do intervalo minimo espera')
-    gate.step(22000, 1140.0, False)
+    gate.step(22000, 1000.0 + 2.0 * TB_PUBLISH_DELTA_LITERS, False)
     check(gate.pending == 3, 'offline: DELTA apos o intervalo enfileira de novo')
 
     hb = PublishGate()
@@ -868,12 +880,12 @@ def main():
     backlog.step(1000, 500.0, True)
     backlog.connection_lost()
     backlog.step(2000, 500.0, False)
-    backlog.step(22000, 620.0, False)
-    backlog.step(33000, 700.0, True)
+    backlog.step(22000, 500.0 + TB_PUBLISH_DELTA_LITERS, False)
+    backlog.step(33000, 500.0 + 2.0 * TB_PUBLISH_DELTA_LITERS, True)
     check(backlog.pending == 3 and backlog.published == 1,
           'reconexao com backlog: leitura nova entra na fila (ordem preservada)')
     backlog.pending = 0
-    backlog.step(45000, 780.0, True)
+    backlog.step(45000, 500.0 + 3.0 * TB_PUBLISH_DELTA_LITERS, True)
     check(backlog.published == 2, 'fila vazia: volta a publicar direto')
 
     boot = PublishGate()

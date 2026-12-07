@@ -115,7 +115,7 @@ struct Gate {
     in.lastPublishedL = lastPublishedL;
     in.nowMs = nowMs;
     in.lastPublishMs = lastPublishMs;
-    in.deltaLiters = 50.0f;
+    in.deltaLiters = 100.0f;  // espelho de config.h (TB_PUBLISH_DELTA_LITERS, D27)
     in.heartbeatMs = 3600000UL;
     in.minIntervalMs = 10000UL;
 
@@ -977,7 +977,7 @@ int main() {
   std::printf("\n== publish_policy::decide ==\n");
 
   publish_policy::Input in;
-  in.deltaLiters = 50.0f;
+  in.deltaLiters = 100.0f;  // espelho de config.h (TB_PUBLISH_DELTA_LITERS, D27)
   in.heartbeatMs = 3600000UL;
   in.minIntervalMs = 10000UL;
   in.lastPublishMs = 1000;
@@ -999,17 +999,17 @@ int main() {
   check(publish_policy::decide(in) == publish_policy::Reason::NONE,
         "volume igual e heartbeat distante: nao publica");
 
-  in.volumeL = 1049.0f;  // +49 L
+  in.volumeL = 1099.0f;  // +99 L
   check(publish_policy::decide(in) == publish_policy::Reason::NONE,
-        "variacao abaixo do delta (49 L): nao publica");
+        "variacao abaixo do delta (99 L): nao publica");
 
-  in.volumeL = 1050.0f;  // +50 L, mas so 1 s desde a ultima publicacao
+  in.volumeL = 1100.0f;  // +100 L, mas so 1 s desde a ultima publicacao
   check(publish_policy::decide(in) == publish_policy::Reason::NONE,
         "delta atingido antes do intervalo minimo: espera");
 
   in.nowMs = 11000;  // 10 s desde a ultima publicacao
   check(publish_policy::decide(in) == publish_policy::Reason::DELTA,
-        "delta de 50 L apos o intervalo minimo: publica (motivo DELTA)");
+        "delta de 100 L apos o intervalo minimo: publica (motivo DELTA)");
 
   in.nowMs = 1000UL + 3600000UL;
   in.volumeL = 1000.0f;
@@ -1043,11 +1043,11 @@ int main() {
   check(gate.pending == 1,
         "offline ~10 s sem variacao: nada entra por ciclo de 250 ms");
 
-  gate.step(12000, 1080.0f, false);
+  gate.step(12000, 1100.0f, false);
   check(gate.pending == 2, "offline: DELTA apos o intervalo minimo enfileira");
-  gate.step(12250, 1140.0f, false);
+  gate.step(12250, 1220.0f, false);
   check(gate.pending == 2, "offline: DELTA antes do intervalo minimo espera");
-  gate.step(22000, 1140.0f, false);
+  gate.step(22000, 1220.0f, false);
   check(gate.pending == 3, "offline: DELTA apos o intervalo enfileira de novo");
 
   Gate hb;
@@ -1075,12 +1075,12 @@ int main() {
   backlog.step(1000, 500.0f, true);
   backlog.publishAfterReconnect = true;
   backlog.step(2000, 500.0f, false);
-  backlog.step(22000, 620.0f, false);
+  backlog.step(22000, 600.0f, false);
   backlog.step(33000, 700.0f, true);
   check(backlog.pending == 3 && backlog.published == 1,
         "reconexao com backlog: leitura nova entra na fila (ordem preservada)");
   backlog.pending = 0;
-  backlog.step(45000, 780.0f, true);
+  backlog.step(45000, 800.0f, true);
   check(backlog.published == 2, "fila vazia: volta a publicar direto");
 
   Gate boot;

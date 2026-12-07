@@ -92,7 +92,8 @@ static_assert(!(USE_SIMULATOR && !USE_TEST_ENDPOINTS),
 // constexpr char FIRMWARE_VERSION[] = "2.2.6"; // acerta o debug no boot
 // constexpr char FIRMWARE_VERSION[] = "2.3.0"; // /ota force
 // constexpr char FIRMWARE_VERSION[] = "2.4.0"; // /reset em dois passos, com confirmacao de 2 min
-constexpr char FIRMWARE_VERSION[] = "2.4.1"; // /help em blocos
+// constexpr char FIRMWARE_VERSION[] = "2.4.1"; // /help em blocos
+constexpr char FIRMWARE_VERSION[] = "2.4.2"; // delta de publicacao no ThingsBoard em 100 L
 
 // ---------------------------------------------------------------------------
 //  Hardware (ESP32 DevKit V1 30 pinos / WROOM-32)
@@ -385,7 +386,12 @@ static_assert(TELEGRAM_RESET_CONFIRM_MS / 60000UL == 2,
 //  - heartbeat periodico (1 hora), mesmo sem mudanca;
 //  - intervalo minimo entre publicacoes por mudanca, para nao inundar o broker
 //    enquanto o filtro esta subindo ou descendo rapido.
-constexpr float    TB_PUBLISH_DELTA_LITERS    = 50.0f;
+//
+// D27 (docs/MIGRATION_DECISIONS.md): o delta passou de 50 L para 100 L. 100 L
+// sao ~2,4 mm de nivel (100 / 41,52) e ~0,25% do teto operacional de 40.000 L:
+// filtra a ondulacao natural do reservatorio sem esconder uma variacao real.
+// FIRST, RECONNECT e o heartbeat de 1 h NAO dependem deste delta.
+constexpr float    TB_PUBLISH_DELTA_LITERS    = 100.0f;
 constexpr uint32_t TB_HEARTBEAT_INTERVAL_MS   = 60UL * 60UL * 1000UL;
 constexpr uint32_t TB_MIN_PUBLISH_INTERVAL_MS = 10000;
 
